@@ -430,9 +430,10 @@ func TestApplyBlockRejectsStructuralTampering(t *testing.T) {
 	}
 
 	cases := []struct {
-		name   string
-		mutate func(b *protocol.Block)
-		substr string // expected substring of the rejection reason
+		name    string
+		mutate  func(b *protocol.Block)
+		mutateS func(s *State, proposerSrc *protocol.Block)
+		substr  string // expected substring of the rejection reason
 	}{
 		{
 			name:   "wrong_height_skip",
@@ -457,6 +458,19 @@ func TestApplyBlockRejectsStructuralTampering(t *testing.T) {
 			},
 			substr: "unknown proposer",
 		},
+		{
+			// Proposer account exists and is staked above the minimum, but has
+			// no registered signing key: apply.go's Registered() guard must
+			// reject before the header signature is even checked. (Reachable
+			// only via a malformed genesis, but it is a distinct consensus
+			// branch and must be independently enforced.)
+			name: "proposer_without_registered_key",
+			mutateS: func(s *State, b *protocol.Block) {
+				s.Accounts[b.Header.Proposer].PubKey = nil
+				s.Accounts[b.Header.Proposer].SigScheme = 0
+			},
+			substr: "no registered key",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -464,7 +478,12 @@ func TestApplyBlockRejectsStructuralTampering(t *testing.T) {
 			// Re-seal TxRoot so the structural check under test is the FIRST
 			// to fire (a mutated header field is outside the tx merkle root
 			// anyway, but re-sealing keeps the intent explicit).
-			tc.mutate(block)
+			if tc.mutate != nil {
+				tc.mutate(block)
+			}
+			if tc.mutateS != nil {
+				tc.mutateS(s, block)
+			}
 			block.Header.TxRoot = block.ComputeTxRoot()
 			_, err := ApplyBlock(s, reg, block)
 			if err == nil {
