@@ -8,6 +8,7 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -236,23 +237,47 @@ func TestE2EMultiNodeMixedFamilyTransactions(t *testing.T) {
 	}
 
 	// Convergence: every follower, independent of its identity scheme, must
-	// compute the identical state the producer did.
+	// compute a state BYTE-IDENTICAL to the producer's — every account, every
+	// field (balance, nonce, staked, pending-unbond, unbonding height, key
+	// bytes, scheme), plus all chain metadata. Consensus is only safe if
+	// independent nodes cannot diverge on any field, so this compares the
+	// whole state map, not a sampled balance.
 	for i, got := range finalStates {
-		if got.Height != want.Height {
-			t.Fatalf("follower %d height = %d, want %d", i, got.Height, want.Height)
+		assertStatesIdentical(t, i, got, want)
+	}
+}
+
+// assertStatesIdentical fails the test unless two states are byte-for-byte
+// equal across all accounts and all metadata. It compares the account SET
+// (no extra/missing addresses) and every field of every account, including
+// the registered public key bytes and signature scheme.
+func assertStatesIdentical(t *testing.T, node int, got, want *state.State) {
+	t.Helper()
+	if got.Height != want.Height {
+		t.Fatalf("follower %d height = %d, want %d", node, got.Height, want.Height)
+	}
+	if !got.LastBlockHash.Equal(want.LastBlockHash) {
+		t.Fatalf("follower %d LastBlockHash diverged", node)
+	}
+	if got.LastBlockTime != want.LastBlockTime {
+		t.Fatalf("follower %d LastBlockTime = %d, want %d", node, got.LastBlockTime, want.LastBlockTime)
+	}
+	if len(got.Accounts) != len(want.Accounts) {
+		t.Fatalf("follower %d has %d accounts, want %d", node, len(got.Accounts), len(want.Accounts))
+	}
+	for addr, wa := range want.Accounts {
+		ga, ok := got.Accounts[addr]
+		if !ok {
+			t.Fatalf("follower %d missing account %x", node, addr[:4])
 		}
-		if !got.LastBlockHash.Equal(want.LastBlockHash) {
-			t.Fatalf("follower %d state root diverged", i)
+		if ga.Balance != wa.Balance || ga.Nonce != wa.Nonce || ga.Staked != wa.Staked ||
+			ga.PendingUnbond != wa.PendingUnbond || ga.UnbondingAt != wa.UnbondingAt ||
+			ga.SigScheme != wa.SigScheme {
+			t.Fatalf("follower %d account %x field divergence:\n got=%+v\nwant=%+v",
+				node, addr[:4], *ga, *wa)
 		}
-		if got.TotalSupply() != want.TotalSupply() {
-			t.Fatalf("follower %d supply = %d, want %d", i, got.TotalSupply(), want.TotalSupply())
-		}
-		if got.Accounts[recipient].Balance != want.Accounts[recipient].Balance {
-			t.Fatalf("follower %d recipient balance diverged: %d vs %d",
-				i, got.Accounts[recipient].Balance, want.Accounts[recipient].Balance)
-		}
-		if got.Accounts[proposer.addr].Balance != want.Accounts[proposer.addr].Balance {
-			t.Fatalf("follower %d proposer fee balance diverged", i)
+		if !bytes.Equal(ga.PubKey, wa.PubKey) {
+			t.Fatalf("follower %d account %x PubKey bytes diverged", node, addr[:4])
 		}
 	}
 }
