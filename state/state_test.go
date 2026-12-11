@@ -384,6 +384,100 @@ func TestApplyBlockValidatesAndRoutesFees(t *testing.T) {
 	_ = pk
 }
 
+// TestApplyBlockRejectsStructuralTampering is the negative control for the
+// block-LINKAGE and PROPOSER-AUTHENTICITY invariants applied before any
+// transaction is touched. Each subcase takes one fully valid block and
+// mutates exactly ONE structural field, proving that field alone is enough
+// to reject the block. These are the checks that stop a peer from splicing
+// a block onto the wrong parent, skipping/repeating a height, or crediting
+// fees to an account that never staked — consensus-safety invariants that
+// must each be independently enforced, not merely implied by another check.
+func TestApplyBlockRejectsStructuralTampering(t *testing.T) {
+	newValid := func(t *testing.T) (*State, *crypto.Registry, *protocol.Block) {
+		t.Helper()
+		s, reg, suite, _, sk := newTestChain(t)
+		sender := senderAddr(t, s)
+		proposer, proposerSK := newStakedProposer(t, s, suite)
+		parent := &protocol.BlockHeader{Version: 1, Height: 1, Proposer: proposer}
+		s.LastBlockHash = parent.Hash()
+		s.Height = 1
+
+		recipient := protocol.Address{9}
+		s.Accounts[recipient] = &Account{}
+		tx := signedTx(t, suite, sk, sender, 0, protocol.TxTransfer, recipient, MinStake, BaseFee)
+		block := &protocol.Block{
+			Header: protocol.BlockHeader{
+				Version:   1,
+				Height:    2,
+				Timestamp: 1730000000000,
+				PrevHash:  parent.Hash(),
+				Proposer:  proposer,
+			},
+			Transactions: []*protocol.Transaction{tx},
+		}
+		block.Header.TxRoot = block.ComputeTxRoot()
+		signBlock(t, suite, proposerSK, &block.Header)
+		return s, reg, block
+	}
+
+	// Baseline: the untouched block must apply, or the negatives below would
+	// pass vacuously.
+	{
+		s, reg, block := newValid(t)
+		if _, err := ApplyBlock(s, reg, block); err != nil {
+			t.Fatalf("baseline valid block rejected: %v", err)
+		}
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(b *protocol.Block)
+		substr string // expected substring of the rejection reason
+	}{
+		{
+			name:   "wrong_height_skip",
+			mutate: func(b *protocol.Block) { b.Header.Height = 3 },
+			substr: "block height",
+		},
+		{
+			name:   "wrong_height_repeat",
+			mutate: func(b *protocol.Block) { b.Header.Height = 1 },
+			substr: "block height",
+		},
+		{
+			name:   "prev_hash_mismatch",
+			mutate: func(b *protocol.Block) { b.Header.PrevHash = protocol.Hash{0xAB} },
+			substr: "prev hash mismatch",
+		},
+		{
+			name: "unknown_proposer",
+			mutate: func(b *protocol.Block) {
+				b.Header.Proposer = protocol.Address{0x99}
+				b.Header.ProposerSig = nil // no key to sign with anyway
+			},
+			substr: "unknown proposer",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, reg, block := newValid(t)
+			// Re-seal TxRoot so the structural check under test is the FIRST
+			// to fire (a mutated header field is outside the tx merkle root
+			// anyway, but re-sealing keeps the intent explicit).
+			tc.mutate(block)
+			block.Header.TxRoot = block.ComputeTxRoot()
+			_, err := ApplyBlock(s, reg, block)
+			if err == nil {
+				t.Fatalf("%s: tampered block accepted", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.substr) {
+				t.Fatalf("%s: rejected for the wrong reason: %v (want %q)",
+					tc.name, err, tc.substr)
+			}
+		})
+	}
+}
+
 // TestEnrollmentSelfCertifying covers the first-registration path: an
 // unregistered account may ONLY send TxRegisterKey, the payload key must
 // derive to the sender address, and once registered the account can send
