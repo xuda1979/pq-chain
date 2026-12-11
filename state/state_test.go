@@ -1134,6 +1134,70 @@ func TestHeaderSignBytesBindsEveryField(t *testing.T) {
 	}
 }
 
+// TestSignDomainsAreDisjoint is the cross-context signature-confusion negative
+// control. Transaction SignBytes carry the "pq-tx-v1:" tag and header
+// SignBytes carry "pq-hdr-v1:", so a signature minted for one consensus
+// context must never verify in the other even when the same key signs both.
+// Without this domain separation a proposer's header signature could be
+// replayed as a transaction (or vice versa) to forge an authorized action.
+// Both directions are exercised with a single key so the only difference is
+// the signed message, isolating the domain tag as the rejector.
+func TestSignDomainsAreDisjoint(t *testing.T) {
+	s, reg, suite, _, _ := newTestChain(t)
+	proposer, proposerSK := newStakedProposer(t, s, suite)
+
+	// A valid header signed by the proposer key.
+	h := &protocol.BlockHeader{
+		Version:   1,
+		Height:    2,
+		Timestamp: 1730000000000,
+		PrevHash:  protocol.Hash{1},
+		TxRoot:    protocol.Hash{2},
+		Proposer:  proposer,
+	}
+	signBlock(t, suite, proposerSK, h)
+	if err := verifyHeader(s, reg, h); err != nil {
+		t.Fatalf("baseline valid header rejected: %v", err)
+	}
+
+	// Direction 1: replay the header signature as a transaction signature.
+	// The tx is otherwise well-formed and signed by the proposer account, so
+	// only the domain tag stands between the two contexts.
+	tx := &protocol.Transaction{
+		Sender:    proposer,
+		Nonce:     0,
+		Kind:      protocol.TxTransfer,
+		To:        protocol.Address{7},
+		Amount:    1,
+		Fee:       BaseFee,
+		SigScheme: protocol.SchemeMLDSA65,
+		Signature: append([]byte(nil), h.ProposerSig...),
+	}
+	s.Accounts[tx.To] = &Account{}
+	if err := VerifyTransaction(s, reg, tx); err == nil {
+		t.Fatal("header signature verified as a transaction signature — tx/header domains overlap")
+	}
+
+	// Direction 2: replay a valid transaction signature as a header signature.
+	// Sanity-check the tx signature first so a rejection above is meaningful.
+	goodTx := signedTx(t, suite, proposerSK, proposer, 0, protocol.TxTransfer, protocol.Address{7}, 1, BaseFee)
+	if err := VerifyTransaction(s, reg, goodTx); err != nil {
+		t.Fatalf("baseline valid tx rejected: %v", err)
+	}
+	h2 := &protocol.BlockHeader{
+		Version:      1,
+		Height:       2,
+		Timestamp:    1730000000000,
+		PrevHash:     protocol.Hash{1},
+		TxRoot:       protocol.Hash{2},
+		Proposer:     proposer,
+		ProposerSig:  append([]byte(nil), goodTx.Signature...),
+	}
+	if err := verifyHeader(s, reg, h2); err == nil {
+		t.Fatal("transaction signature verified as a header signature — tx/header domains overlap")
+	}
+}
+
 // senderAddr finds the single funded account address in the test state.
 func senderAddr(t *testing.T, s *State) protocol.Address {
 	t.Helper()
