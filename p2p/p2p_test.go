@@ -462,6 +462,121 @@ func TestServerSurvivesHostilePeers(t *testing.T) {
 	}
 }
 
+// TestServerHostileBurstDoesNotDisturbHonestSync runs honest clients doing
+// full chain syncs CONCURRENTLY with a burst of hostile peers injecting
+// garbage handshakes, oversize frame lengths and truncated writes on the same
+// small-capacity server. Every honest client must still complete its sync
+// correctly: each connection is handled independently, so one peer's
+// malformed or truncated traffic can never corrupt another peer's session,
+// starve the accept loop, or wedge the server. This is the "behaviours from
+// different nodes at once" isolation property a production node needs.
+func TestServerHostileBurstDoesNotDisturbHonestSync(t *testing.T) {
+	reg, newsuite := testRegistry(t)
+	const chainLen = 40
+	id, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A small MaxConns makes the hostile burst contend with honest clients for
+	// handler slots, exercising the isolation harder than the default cap.
+	srv, err := Listen(Config{Version: ProtocolVersion, Registry: reg, NewSuite: newsuite, Chain: newMemChain(chainLen), MaxConns: 8}, id, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go srv.Serve(ctx)
+	addr := srv.Addr().String()
+
+	stop := make(chan struct{})
+	var hostile sync.WaitGroup
+	// Hostile peers: three flavours, looping until the honest clients finish.
+	for i := 0; i < 24; i++ {
+		hostile.Add(1)
+		go func(kind int) {
+			defer hostile.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				nc, err := net.DialTimeout("tcp", addr, dialTimeout)
+				if err != nil {
+					continue
+				}
+				switch kind % 3 {
+				case 0: // garbage handshake body
+					var lb [4]byte
+					binary.LittleEndian.PutUint32(lb[:], 6)
+					nc.Write(lb[:])
+					nc.Write([]byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x01})
+				case 1: // oversize announced frame length
+					var huge [4]byte
+					binary.LittleEndian.PutUint32(huge[:], maxFrame+1)
+					nc.Write(huge[:])
+				case 2: // truncated: announce length then send nothing
+					var lb [4]byte
+					binary.LittleEndian.PutUint32(lb[:], 100)
+					nc.Write(lb[:])
+					time.Sleep(2 * time.Millisecond)
+				}
+				nc.Close()
+			}
+		}(i)
+	}
+
+	// Honest clients run their full syncs concurrently with the burst.
+	const honest = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, honest)
+	for i := 0; i < honest; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, err := NewIdentity(newsuite())
+			if err != nil {
+				errs <- err
+				return
+			}
+			client := NewClient(Config{Version: ProtocolVersion, Registry: reg, NewSuite: newsuite, Chain: newMemChain(0)}, id)
+			peer, err := client.Dial(addr)
+			if err != nil {
+				errs <- fmt.Errorf("dial: %w", err)
+				return
+			}
+			defer peer.Close()
+			var got []uint64
+			last, err := Sync(peer, 0, 7, func(b *protocol.Block) error {
+				got = append(got, b.Header.Height)
+				return nil
+			})
+			if err != nil {
+				errs <- fmt.Errorf("sync under hostile burst: %w", err)
+				return
+			}
+			if last != chainLen || len(got) != chainLen {
+				errs <- fmt.Errorf("synced to %d with %d blocks under burst, want %d", last, len(got), chainLen)
+				return
+			}
+			for j, h := range got {
+				if h != uint64(j+1) {
+					errs <- fmt.Errorf("height %d out of order at %d under burst", h, j)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	hostile.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
 // TestServerConnectionCapBoundsConcurrentHandlers proves the accept loop caps
 // concurrently-handled connections: with MaxConns=2, two peers that connect
 // and then stall mid-handshake occupy both slots, so a third connection is
