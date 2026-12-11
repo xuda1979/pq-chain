@@ -596,6 +596,40 @@ func TestEnrollmentSelfCertifying(t *testing.T) {
 	}
 }
 
+// TestVerifyTransactionRejectsUnknownSender pins the very first
+// VerifyTransaction guard: a transaction whose sender has no account at all
+// is rejected with ErrUnknownAccount before any signature work. Without this
+// the state machine could accidentally treat an unallocated address as a
+// zero-balance account and (e.g.) let it enroll by deriving a matching key.
+// The fuzz target accepts ErrUnknownAccount as a valid outcome; this test
+// makes the specific contract deterministic.
+func TestVerifyTransactionRejectsUnknownSender(t *testing.T) {
+	s, reg, suite, _, sk := newTestChain(t)
+	ghost := protocol.Address{0xDE, 0xAD}
+	if _, ok := s.Accounts[ghost]; ok {
+		t.Fatal("precondition: ghost address already has an account")
+	}
+	tx := &protocol.Transaction{
+		Sender: ghost, Nonce: 0, Kind: protocol.TxRegisterKey,
+		Fee: BaseFee, SigScheme: protocol.SchemeMLDSA65,
+	}
+	// Give it a payload key and a signature so ONLY the unknown-account
+	// guard can be the reason for rejection.
+	pk, _, err := suite.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sk
+	tx.Payload = pk
+	if expected, derr := crypto.DeriveAddress(suite.Scheme(), pk); derr == nil && expected == ghost {
+		t.Fatal("precondition: payload derives to the ghost address")
+	}
+	err = VerifyTransaction(s, reg, tx)
+	if !errors.Is(err, ErrUnknownAccount) {
+		t.Fatalf("unknown sender: got %v, want ErrUnknownAccount", err)
+	}
+}
+
 // TestCrossSchemeRotation rotates a registered ML-DSA-65 account to an
 // ML-DSA-44 key: the rotation signature is made with the OLD key (which
 // authorizes it), the new scheme rides in Payload/SigScheme, and after
