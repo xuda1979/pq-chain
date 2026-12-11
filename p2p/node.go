@@ -22,6 +22,14 @@ const (
 	// maxFrame bounds a single on-wire frame body.
 	maxFrame = MaxMessageLen
 
+	// maxHandshakeLen bounds the *pre-auth* opening handshake blob that
+	// readRaw will accept and allocate. A legitimate handshake is well under
+	// 20 KB (address + scheme + height + nonce + up to composite pk 2624 +
+	// up to MaxSignatureSize 16384); 64 KiB is a generous ceiling. Without
+	// this, an unauthenticated peer could announce a 16 MiB handshake and
+	// force a 16 MiB allocation per connection before proving anything.
+	maxHandshakeLen = 64 << 10
+
 	// handshakeTimeout bounds the exchange of opening handshakes.
 	handshakeTimeout = 15 * time.Second
 
@@ -33,6 +41,14 @@ const (
 
 	// dialTimeout bounds an outbound connection.
 	dialTimeout = 15 * time.Second
+
+	// defaultMaxConns bounds the number of connections a server handles
+	// concurrently. Each inbound connection holds a goroutine, socket and
+	// two buffers while it handshakes (up to handshakeTimeout) and serves;
+	// without a cap a peer opening sockets faster than they handshake could
+	// grow the server's resource use without bound. Requests beyond the cap
+	// queue in the OS listen backlog and drain as slots free (backpressure).
+	defaultMaxConns = 256
 )
 
 // ErrDisconnected is returned when the peer closed the session mid-request.
@@ -95,6 +111,11 @@ type Config struct {
 	NewSuite func() crypto.Signer
 	// Chain answers header/block requests.
 	Chain Chain
+	// MaxConns bounds the number of inbound connections the server handles
+	// concurrently (0 uses defaultMaxConns). Excess connections wait in the
+	// OS listen backlog until a slot frees, so a flood cannot pin goroutines,
+	// sockets and buffers without bound.
+	MaxConns int
 }
 
 // conn wraps a socket with buffered framing.
@@ -103,13 +124,31 @@ type conn struct {
 	r  *bufio.Reader
 	w  *bufio.Writer
 	mu sync.Mutex
+	// sx is the hybrid encrypted session established after the opening
+	// identity handshake. Frames go through it once non-nil.
+	sx *crypto.Transport
 }
 
 func newConn(nc net.Conn) *conn {
 	return &conn{nc: nc, r: bufio.NewReader(nc), w: bufio.NewWriter(nc)}
 }
 
-func (c *conn) close() { c.nc.Close() }
+func (c *conn) close() {
+	if c.sx != nil {
+		c.sx.Close()
+	}
+	c.nc.Close()
+}
+
+// connIO adapts a conn to crypto.DeadlineIO so the hybrid handshake and
+// frame encryption run over the same buffered socket.
+type connIO struct{ c *conn }
+
+func (io *connIO) Read(b []byte) (int, error)         { return io.c.r.Read(b) }
+func (io *connIO) Write(b []byte) (int, error)        { return io.c.w.Write(b) }
+func (io *connIO) Flush() error                       { return io.c.w.Flush() }
+func (io *connIO) SetReadDeadline(t time.Time) error  { return io.c.nc.SetReadDeadline(t) }
+func (io *connIO) SetWriteDeadline(t time.Time) error { return io.c.nc.SetWriteDeadline(t) }
 
 // writeRaw sends a length-prefixed blob (handshake stage).
 func (c *conn) writeRaw(b []byte) error {
@@ -124,19 +163,19 @@ func (c *conn) writeRaw(b []byte) error {
 	return c.w.Flush()
 }
 
-// writeFrame sends a message frame under the session.
+// writeFrame sends a message frame as an encrypted transport frame.
 func (c *conn) writeFrame(m *Message) error {
 	body := m.Marshal()
 	if len(body) > maxFrame {
 		return fmt.Errorf("p2p: frame %d bytes exceeds %d", len(body), maxFrame)
 	}
-	c.nc.SetWriteDeadline(time.Now().Add(writeTimeout))
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.writeRaw(body)
+	return c.sx.WriteFrame(body)
 }
 
-// readRaw reads one length-prefixed blob.
+// readRaw reads one length-prefixed blob. It is used only for the pre-auth
+// opening handshake, so it enforces the much smaller maxHandshakeLen rather
+// than the general maxFrame: an unauthenticated peer cannot force a large
+// allocation before it has proven anything.
 func readRaw(r *bufio.Reader, nc net.Conn, timeout time.Duration) ([]byte, error) {
 	nc.SetReadDeadline(time.Now().Add(timeout))
 	var lenBuf [4]byte
@@ -144,8 +183,8 @@ func readRaw(r *bufio.Reader, nc net.Conn, timeout time.Duration) ([]byte, error
 		return nil, fmt.Errorf("p2p: read length: %w", err)
 	}
 	n := binary.LittleEndian.Uint32(lenBuf[:])
-	if n == 0 || n > maxFrame {
-		return nil, fmt.Errorf("p2p: frame too large: %d", n)
+	if n == 0 || n > maxHandshakeLen {
+		return nil, fmt.Errorf("p2p: handshake too large: %d", n)
 	}
 	b := make([]byte, n)
 	if _, err := io.ReadFull(r, b); err != nil {
@@ -154,9 +193,9 @@ func readRaw(r *bufio.Reader, nc net.Conn, timeout time.Duration) ([]byte, error
 	return b, nil
 }
 
-// readFrame reads one session message.
+// readFrame reads one decrypted session message.
 func (c *conn) readFrame() (*Message, error) {
-	raw, err := readRaw(c.r, c.nc, readTimeout)
+	raw, err := c.sx.ReadFrame()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil, io.EOF
@@ -188,10 +227,9 @@ func (p *Peer) Close() { p.conn.close() }
 
 // Server accepts and serves inbound connections.
 type Server struct {
-	cfg  Config
-	id   *Identity
-	ln   net.Listener
-	keep []*Peer
+	cfg Config
+	id  *Identity
+	ln  net.Listener
 }
 
 // Listen binds addr (e.g. "127.0.0.1:0").
@@ -210,11 +248,29 @@ func (s *Server) Addr() net.Addr { return s.ln.Addr() }
 func (s *Server) Close() error { return s.ln.Close() }
 
 // Serve accepts peers until ctx is cancelled. Each peer is handled on its
-// own goroutine.
+// own goroutine, but the number of concurrently handled connections is
+// bounded by MaxConns: when the cap is reached, Serve stops accepting until
+// a handler finishes, so the excess waits in the OS listen backlog instead
+// of spawning unbounded goroutines/buffers.
 func (s *Server) Serve(ctx context.Context) {
+	maxConns := s.cfg.MaxConns
+	if maxConns <= 0 {
+		maxConns = defaultMaxConns
+	}
+	// sem is a counting semaphore: one token per in-flight handler.
+	sem := make(chan struct{}, maxConns)
 	for {
+		// Acquire before accepting so a flooded backlog does not pile up
+		// accepted-but-unhandled sockets beyond the cap. Release on ctx
+		// cancellation so a blocked acquire can exit.
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
 		nc, err := s.ln.Accept()
 		if err != nil {
+			<-sem
 			select {
 			case <-ctx.Done():
 				return
@@ -222,7 +278,10 @@ func (s *Server) Serve(ctx context.Context) {
 				continue
 			}
 		}
-		go s.handle(ctx, nc)
+		go func() {
+			defer func() { <-sem }()
+			s.handle(ctx, nc)
+		}()
 	}
 }
 
@@ -233,7 +292,6 @@ func (s *Server) handle(ctx context.Context, nc net.Conn) {
 	if err != nil {
 		return
 	}
-	s.keep = append(s.keep, peer)
 	for {
 		select {
 		case <-ctx.Done():
@@ -276,8 +334,11 @@ func (s *Server) serve(m *Message) (*Message, error) {
 	}
 }
 
-// acceptHandshake sends ours, then reads and verifies the peer's. Writing
-// first on both sides avoids the classic simultaneous-send deadlock.
+// acceptHandshake performs the full server-side session setup: the
+// plaintext ML-DSA identity handshake, the hybrid X25519+ML-KEM-1024 key
+// exchange, and the transcript-bound identity authentication that turns
+// the opportunistic KX into an authenticated key exchange. Only then is
+// the peer considered established and its frames are encrypted.
 func (s *Server) acceptHandshake(nc net.Conn) (*Peer, error) {
 	c := newConn(nc)
 	oh, err := s.ownHandshake()
@@ -296,6 +357,20 @@ func (s *Server) acceptHandshake(nc net.Conn) (*Peer, error) {
 		return nil, err
 	}
 	if err := ph.Verify(s.cfg.Registry); err != nil {
+		return nil, err
+	}
+	// Hybrid key exchange (responder/encapsulating side).
+	if err := c.exchangeKx(true); err != nil {
+		return nil, err
+	}
+	// Bind the ephemeral exchange to both verified identities: we sign the
+	// transcript with our own key and require the peer's signature before
+	// any application frame is accepted. Both sides send before reading,
+	// so order here does not deadlock.
+	if err := c.sendKxAuth(s.id, s.cfg.NewSuite, oh.Address, ph.Address); err != nil {
+		return nil, err
+	}
+	if err := c.verifyKxAuth(s.cfg.Registry, ph.Scheme, ph.PublicKey, ph.Address, oh.Address); err != nil {
 		return nil, err
 	}
 	return &Peer{id: ph.Address, conn: c, height: ph.Height}, nil
@@ -365,7 +440,89 @@ func (c *Client) Dial(addr string) (*Peer, error) {
 		nc.Close()
 		return nil, err
 	}
+	// Hybrid key exchange (initiator/decapsulating side).
+	if err := cc.exchangeKx(false); err != nil {
+		nc.Close()
+		return nil, err
+	}
+	// Bind the KX to both verified identities; peer's signature is required
+	// before any application frame is accepted.
+	if err := cc.sendKxAuth(c.id, c.cfg.NewSuite, oh.Address, sh.Address); err != nil {
+		nc.Close()
+		return nil, err
+	}
+	if err := cc.verifyKxAuth(c.cfg.Registry, sh.Scheme, sh.PublicKey, sh.Address, oh.Address); err != nil {
+		nc.Close()
+		return nil, err
+	}
 	return &Peer{id: sh.Address, conn: cc, height: sh.Height}, nil
+}
+
+// exchangeKx runs the hybrid X25519+ML-KEM-1024 session key exchange over
+// the connection, encrypting all subsequent frames. Each side writes its
+// contribution before reading the peer's, preserving the simultaneous-send
+// pattern that avoids handshake deadlock. isServer selects the
+// server/encapsulating side of the exchange.
+func (c *conn) exchangeKx(isServer bool) error {
+	dio := &connIO{c: c}
+	var sx *crypto.Transport
+	var err error
+	if isServer {
+		sx, err = crypto.ServerHandshake(dio)
+	} else {
+		sx, err = crypto.ClientHandshake(dio)
+	}
+	if err != nil {
+		return err
+	}
+	c.sx = sx
+	return nil
+}
+
+// sendKxAuth signs this side's handshake transcript with the node identity
+// and sends it as the first encrypted frame. Signing the canonical KX
+// transcript (myHandshakeBytes || peerHandshakeBytes) pins the ephemeral
+// exchange to the ML-DSA identity from the opening handshake, so an
+// adversary relaying the identity handshake cannot splice the KX.
+func (c *conn) sendKxAuth(id *Identity, newsuite func() crypto.Signer, myAddr, peerAddr protocol.Address) error {
+	var msg []byte
+	msg = append(msg, kxAuthPrefix...)
+	msg = append(msg, protocol.ChainID...)
+	msg = append(msg, byte(ProtocolVersion))
+	msg = append(msg, myAddr[:]...)
+	msg = append(msg, peerAddr[:]...)
+	msg = append(msg, c.sx.Transcript()...)
+	sig, err := newsuite().Sign(id.SK, msg)
+	if err != nil {
+		return err
+	}
+	return c.writeFrame(&Message{Type: MsgKxAuth, KxSig: sig})
+}
+
+// verifyKxAuth expects the peer's MsgKxAuth as the first decrypted frame
+// and verifies the transcript signature under the peer's identity key.
+//
+//	myAddr is the local address, peerAddr the verified handshake address.
+func (c *conn) verifyKxAuth(reg *crypto.Registry, scheme protocol.SignatureScheme, pk crypto.PublicKey, peerAddr, myAddr protocol.Address) error {
+	m, err := c.readFrame()
+	if err != nil {
+		return err
+	}
+	if m.Type != MsgKxAuth {
+		return fmt.Errorf("p2p: frame %d, want kx-auth", m.Type)
+	}
+	var msg []byte
+	msg = append(msg, kxAuthPrefix...)
+	msg = append(msg, protocol.ChainID...)
+	msg = append(msg, byte(ProtocolVersion))
+	msg = append(msg, peerAddr[:]...)
+	msg = append(msg, myAddr[:]...)
+	msg = append(msg, c.sx.Transcript()...)
+	v, err := reg.Verifier(scheme)
+	if err != nil {
+		return err
+	}
+	return v.Verify(pk, msg, m.KxSig)
 }
 
 // request sends a request frame and reads the single expected response.

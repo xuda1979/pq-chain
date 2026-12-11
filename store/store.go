@@ -13,6 +13,12 @@
 // mid-append is detected on Open and truncated, so a crash loses at most
 // the in-flight block, never corrupts the chain.
 //
+// Writer exclusion uses an advisory flock(2) on the LOCK file (see
+// lock_unix.go / lock_other.go), NOT the file's mere existence: the kernel
+// releases the lock automatically when the owning process exits or crashes,
+// so a stale LOCK file left by a crash never blocks a restart — only a
+// live writer on the same directory does.
+//
 // Consensus-bound: Append validates strictly increasing height (last+1),
 // so the journal can never contain gaps; a node restoring from it always
 // reconstructs a contiguous chain.
@@ -61,12 +67,9 @@ func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, fmt.Errorf("store: mkdir: %w", err)
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "LOCK"), os.O_CREATE|os.O_EXCL, 0o640)
+	lock, err := openLock(dir)
 	if err != nil {
-		if os.IsExist(err) {
-			return nil, ErrLocked
-		}
-		return nil, fmt.Errorf("store: lock: %w", err)
+		return nil, err
 	}
 	f, err := os.OpenFile(filepath.Join(dir, "chain.journal"), os.O_CREATE|os.O_RDWR, 0o640)
 	if err != nil {
@@ -76,8 +79,7 @@ func Open(dir string) (*Store, error) {
 	s := &Store{dir: dir, file: f, lock: lock, index: make(map[uint64]int64), appendOff: 0}
 	if err := s.recover(); err != nil {
 		f.Close()
-		lock.Close()
-		os.Remove(lock.Name())
+		releaseLock(lock)
 		return nil, err
 	}
 	return s, nil
@@ -87,12 +89,11 @@ func Open(dir string) (*Store, error) {
 func (s *Store) Close() error {
 	s.file.Sync()
 	err := s.file.Close()
-	lockErr := os.Remove(s.lock.Name())
-	s.lock.Close()
+	lockErr := releaseLock(s.lock)
 	if err != nil {
 		return fmt.Errorf("store: close journal: %w", err)
 	}
-	if lockErr != nil && !os.IsNotExist(lockErr) {
+	if lockErr != nil {
 		return fmt.Errorf("store: release lock: %w", lockErr)
 	}
 	return nil
@@ -170,18 +171,21 @@ func (s *Store) Append(b *protocol.Block) error {
 	if len(rec) > MaxRecordLen {
 		return fmt.Errorf("store: block %d bytes exceeds %d", len(rec), MaxRecordLen)
 	}
-	var lenBuf [4]byte
-	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(rec)))
-	if _, err := s.file.Write(lenBuf[:]); err != nil {
-		return fmt.Errorf("store: write length: %w", err)
-	}
-	if _, err := s.file.Write(rec); err != nil {
+	// Write the record as a single buffer at the tracked append offset using
+	// WriteAt. recover() reads via ReadAt and never seeks the descriptor, so
+	// relying on the file cursor with plain Write would land at offset 0
+	// after a restart and overwrite earlier blocks; WriteAt is independent
+	// of the cursor and keeps appends contiguous with the recovered tail.
+	recBuf := make([]byte, 4+len(rec))
+	binary.LittleEndian.PutUint32(recBuf[:4], uint32(len(rec)))
+	copy(recBuf[4:], rec)
+	off := s.appendOff
+	if _, err := s.file.WriteAt(recBuf, off); err != nil {
 		return fmt.Errorf("store: write record: %w", err)
 	}
 	if err := s.file.Sync(); err != nil {
 		return fmt.Errorf("store: sync: %w", err)
 	}
-	off := s.appendOff
 	s.last = b.Header.Height
 	s.index[b.Header.Height] = off
 	s.appendOff += 4 + int64(len(rec))

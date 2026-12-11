@@ -1,9 +1,15 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
+	"net"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/xuda1979/pq-chain/crypto"
 	"github.com/xuda1979/pq-chain/protocol"
@@ -213,3 +219,446 @@ func TestSyncOverLoopback(t *testing.T) {
 
 // reappend is a no-op stub the test uses to keep memChain valid.
 func (m *memChain) reappend(n int) error { return nil }
+
+// setUpServer starts a headless server with the given chain length and
+// returns it plus the cancel function for its Serve context.
+func setUpServer(t *testing.T, reg *crypto.Registry, newsuite func() crypto.Signer, chain *memChain) (*Server, context.CancelFunc) {
+	t.Helper()
+	id, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := Listen(Config{Version: ProtocolVersion, Registry: reg, NewSuite: newsuite, Chain: chain}, id, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	go srv.Serve(ctx)
+	return srv, cancel
+}
+
+// TestWireCarriesNoPlaintextFrames is the F1 end-to-end confidentiality
+// control: a full chain sync runs through a byte-recording proxy, and the
+// captured wire bytes must never contain the plaintext encoding of the
+// frames the client sends. Under the pre-F1 plaintext p2p this pattern
+// appeared verbatim on the wire; with session encryption it cannot.
+func TestWireCarriesNoPlaintextFrames(t *testing.T) {
+	reg, newsuite := testRegistry(t)
+	srv, _ := setUpServer(t, reg, newsuite, newMemChain(50))
+
+	// Byte-recording proxy in front of the server.
+	lip, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lip.Close()
+	target := srv.Addr().String()
+	var mu sync.Mutex
+	var seen []byte
+	go func() {
+		for {
+			prox, err := lip.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.DialTimeout("tcp", target, dialTimeout)
+			if err != nil {
+				prox.Close()
+				continue
+			}
+			relay := func(dst, src net.Conn) {
+				buf := make([]byte, 8192)
+				for {
+					n, err := src.Read(buf)
+					if n > 0 {
+						mu.Lock()
+						seen = append(seen, buf[:n]...)
+						mu.Unlock()
+						dst.Write(buf[:n])
+					}
+					if err != nil {
+						break
+					}
+				}
+				dst.Close()
+			}
+			go relay(up, prox)
+			go relay(prox, up)
+		}
+	}()
+
+	clientChain := newMemChain(0)
+	clientID, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(Config{Version: ProtocolVersion, Registry: reg, NewSuite: newsuite, Chain: clientChain}, clientID)
+	peer, err := client.Dial(lip.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer peer.Close()
+	if _, err := Sync(peer, 0, 10, func(b *protocol.Block) error { return nil }); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+
+	// The first request Sync issues is GetHeaders(start=1, count=10); its
+	// plaintext Marshal() is type byte 02 followed by the LE fields. The
+	// full on-wire plaintext frame (4-byte LE length prefix + body) is
+	// exactly those 17 bytes. It must never appear in any captured stream.
+	body := (&Message{Type: MsgGetHeaders, Start: 1, Count: 10}).Marshal()
+	want := append([]byte{byte(len(body)), 0, 0, 0}, body...) // LE32 body length
+	mu.Lock()
+	captured := append([]byte(nil), seen...)
+	mu.Unlock()
+	if len(captured) == 0 {
+		t.Fatal("proxy captured no traffic")
+	}
+	if bytes.Contains(captured, want) {
+		t.Fatal("plaintext request frame observed on the wire (F1 regression)")
+	}
+}
+
+// TestServerSurvivesHostilePeers proves a node's accept loop is resilient to
+// misbehaving peers: a peer that sends garbage instead of a handshake, and a
+// peer that announces an oversize frame, must each be dropped without
+// crashing or wedging the server, and an honest node must still be able to
+// dial in and sync afterwards. This is the DoS/fault-tolerance property a
+// production node needs against "behaviors from different nodes".
+func TestServerSurvivesHostilePeers(t *testing.T) {
+	reg, newsuite := testRegistry(t)
+	srv, cancel := setUpServer(t, reg, newsuite, newMemChain(20))
+	defer cancel()
+
+	// 1. Peer that opens a connection and writes non-handshake garbage.
+	nc1, err := net.DialTimeout("tcp", srv.Addr().String(), dialTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A raw blob whose declared length is small but whose body is junk: the
+	// server reads it, fails Handshake.Unmarshal, and drops the conn.
+	if err := newConn(nc1).writeRaw([]byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x01}); err != nil {
+		t.Fatal(err)
+	}
+	nc1.Close()
+
+	// 2. Peer that announces an oversize frame length (> maxFrame) and then
+	// stalls: the server's readRaw must reject the length and drop it.
+	nc2, err := net.DialTimeout("tcp", srv.Addr().String(), dialTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var huge [4]byte
+	binary.LittleEndian.PutUint32(huge[:], maxFrame+1)
+	if _, err := nc2.Write(huge[:]); err != nil {
+		t.Fatal(err)
+	}
+	nc2.Close()
+
+	// 2b. Peer that announces a pre-auth handshake larger than maxHandshakeLen
+	// but well under the general maxFrame (e.g. 1 MiB): the old readRaw would
+	// have accepted the length and allocated 1 MiB before reading, per
+	// connection, with no authentication. It must now be shed at the length
+	// check without a large allocation.
+	nc3, err := net.DialTimeout("tcp", srv.Addr().String(), dialTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mid [4]byte
+	binary.LittleEndian.PutUint32(mid[:], maxHandshakeLen+1) // just over the handshake cap
+	if _, err := nc3.Write(mid[:]); err != nil {
+		t.Fatal(err)
+	}
+	// Send a few body bytes then stall; the server must reject on the length
+	// prefix alone and drop the conn rather than block or allocate the body.
+	nc3.Write([]byte{0x00, 0x01, 0x02, 0x03})
+	nc3.Close()
+
+	// 3. After the abuse, an honest node must still handshake + sync fully:
+	// the server kept serving.
+	honestID, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(Config{Version: ProtocolVersion, Registry: reg, NewSuite: newsuite, Chain: newMemChain(0)}, honestID)
+	peer, err := client.Dial(srv.Addr().String())
+	if err != nil {
+		t.Fatalf("honest dial after hostile peers: %v", err)
+	}
+	defer peer.Close()
+	var got int
+	if _, err := Sync(peer, 0, 10, func(b *protocol.Block) error { got++; return nil }); err != nil {
+		t.Fatalf("honest sync after hostile peers: %v", err)
+	}
+	if got != 20 {
+		t.Fatalf("honest node synced %d blocks after abuse, want 20", got)
+	}
+}
+
+// TestServerConnectionCapBoundsConcurrentHandlers proves the accept loop caps
+// concurrently-handled connections: with MaxConns=2, two peers that connect
+// and then stall mid-handshake occupy both slots, so a third connection is
+// not accepted/handled until a slot frees. Once a stalled peer disconnects
+// (freeing its slot), the third connection is promptly handled. This is the
+// backpressure property that stops a connection flood from pinning unbounded
+// goroutines, sockets and buffers.
+func TestServerConnectionCapBoundsConcurrentHandlers(t *testing.T) {
+	reg, newsuite := testRegistry(t)
+	id, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := Listen(Config{Version: ProtocolVersion, Registry: reg, NewSuite: newsuite, Chain: newMemChain(1), MaxConns: 2}, id, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go srv.Serve(ctx)
+
+	// Two peers connect and stall: they occupy both handler slots because
+	// each is blocked reading a handshake (with a 15s handshake timeout).
+	nc1, err := net.DialTimeout("tcp", srv.Addr().String(), dialTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc1.Close()
+	nc2, err := net.DialTimeout("tcp", srv.Addr().String(), dialTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc2.Close()
+
+	// Give the server a moment to accept both into their handlers.
+	time.Sleep(50 * time.Millisecond)
+
+	// The third connection lands in the OS backlog; with the cap saturated
+	// it must NOT be serviced yet. An honest client's dial would block in
+	// the handshake, so a short read deadline on the socket should time out:
+	// the server has not written its handshake because it never accepted it.
+	nc3, err := net.DialTimeout("tcp", srv.Addr().String(), dialTimeout)
+	if err != nil {
+		t.Fatalf("dial third: %v", err)
+	}
+	defer nc3.Close()
+	nc3.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	var probe [1]byte
+	if _, err := nc3.Read(probe[:]); err == nil {
+		t.Fatal("third connection was serviced while MaxConns was saturated")
+	}
+
+	// Free one slot: the stalled peer disconnects, its handler returns, and
+	// the queued third connection should then be accepted and served (the
+	// server writes its handshake).
+	nc1.Close()
+	nc3.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.ReadFull(nc3, probe[:]); err != nil {
+		t.Fatalf("third connection not serviced after a slot freed: %v", err)
+	}
+}
+
+// TestKxAuthRequired is the relay-MITM control: a peer that completes the
+// identity handshake and the hybrid KX but then skips the transcript-bound
+// authentication and sends an application frame directly must be rejected.
+// The server reads the first decrypted frame as the KX-auth proof and
+// drops the connection when it is not one.
+func TestKxAuthRequired(t *testing.T) {
+	reg, newsuite := testRegistry(t)
+	srv, cancel := setUpServer(t, reg, newsuite, newMemChain(1))
+	defer cancel()
+
+	nc, err := net.DialTimeout("tcp", srv.Addr().String(), dialTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	c := newConn(nc)
+
+	// Legitimate identity handshake.
+	rogueID, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raddr, err := rogueID.Address()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oh := &Handshake{Address: raddr, Height: 0}
+	copy(oh.Nonce[:], randomNonce())
+	if err := rogueID.signHandshake(newsuite(), oh); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.writeRaw(oh.Marshal()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := readRaw(c.r, nc, handshakeTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sh Handshake
+	if err := sh.Unmarshal(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Verify(reg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Complete the hybrid KX (initiator side): the server sends its own
+	// confirmation frame here (its MsgKxAuth, since both sides announce the
+	// KX before reading the peer's).
+	if err := c.exchangeKx(false); err != nil {
+		t.Fatalf("kx: %v", err)
+	}
+
+	// Consume the server's KxAuth frame, then skip ours and fire an
+	// application frame directly: the server must see a non-MsgKxAuth first
+	// frame and drop the session.
+	first, err := c.readFrame()
+	if err != nil {
+		t.Fatalf("read server kx-auth: %v", err)
+	}
+	if first.Type != MsgKxAuth {
+		t.Fatalf("server first frame type %d, want MsgKxAuth", first.Type)
+	}
+	if err := c.writeFrame(&Message{Type: MsgGetHeaders, Start: 1, Count: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// The server must have rejected the session: the connection is closed
+	// and there is no reply to read.
+	if _, err := c.readFrame(); err == nil {
+		t.Fatal("server accepted a peer that never authenticated the KX")
+	}
+}
+
+// kxAwareDial completes the identity handshake and the hybrid KX as the
+// initiator but returns control before sending the KxAuth proof, so a test
+// can craft that proof itself. It consumes the server's KxAuth frame. The
+// returned conn has sendSeq==recvSeq==1 (the server's proof read consumed
+// one), so the crafted proof must be the next write.
+func kxAwareDial(t *testing.T, srv *Server, reg *crypto.Registry, newsuite func() crypto.Signer) (*conn, *Handshake, protocol.Address, *Identity) {
+	t.Helper()
+	nc, err := net.DialTimeout("tcp", srv.Addr().String(), dialTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { nc.Close() })
+	c := newConn(nc)
+
+	rogueID, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raddr, err := rogueID.Address()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oh := &Handshake{Address: raddr, Height: 0}
+	copy(oh.Nonce[:], randomNonce())
+	if err := rogueID.signHandshake(newsuite(), oh); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.writeRaw(oh.Marshal()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := readRaw(c.r, nc, handshakeTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sh Handshake
+	if err := sh.Unmarshal(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Verify(reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.exchangeKx(false); err != nil {
+		t.Fatalf("kx: %v", err)
+	}
+	// Server sends its KxAuth immediately (both sides announce before
+	// reading); consume it so the sequence numbers line up.
+	if first, err := c.readFrame(); err != nil || first.Type != MsgKxAuth {
+		t.Fatalf("server kx-auth: %v (%v)", err, first != nil)
+	}
+	return c, &sh, raddr, rogueID
+}
+
+// kxAuthMessage reconstructs exactly the bytes a peer signs for its KxAuth
+// proof, given the KX transcript and the (myAddr, peerAddr) ordering.
+func kxAuthMessage(transcript []byte, myAddr, peerAddr protocol.Address) []byte {
+	var msg []byte
+	msg = append(msg, kxAuthPrefix...)
+	msg = append(msg, protocol.ChainID...)
+	msg = append(msg, byte(ProtocolVersion))
+	msg = append(msg, myAddr[:]...)
+	msg = append(msg, peerAddr[:]...)
+	msg = append(msg, transcript...)
+	return msg
+}
+
+// TestKxAuthBindingRejectsSplice is the cryptographic companion to
+// TestKxAuthRequired: it proves the KxAuth proof is bound to BOTH the
+// verified identity key and the live session transcript, not merely that
+// some MsgKxAuth frame arrives. Two attacks a relaying MITM could attempt:
+//
+//  1. Present a valid identity but sign the proof with a DIFFERENT key
+//     (the attacker's own) — must be rejected because the server verifies
+//     under the identity key it saw in the handshake.
+//  2. Sign with the correct identity key but over a FOREIGN transcript
+//     (splicing a different session's keys) — must be rejected because the
+//     server reconstructs the proof over ITS live transcript.
+//
+// Both must drop the connection.
+func TestKxAuthBindingRejectsSplice(t *testing.T) {
+	t.Run("wrong_signing_key", func(t *testing.T) {
+		reg, newsuite := testRegistry(t)
+		srv, cancel := setUpServer(t, reg, newsuite, newMemChain(1))
+		defer cancel()
+
+		c, sh, raddr, _ := kxAwareDial(t, srv, reg, newsuite)
+		msg := kxAuthMessage(c.sx.Transcript(), raddr, sh.Address)
+
+		// Attacker holds a different key; the identity key the server will
+		// verify against is raddr's, so this signature must not validate.
+		attacker, err := NewIdentity(newsuite())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := newsuite().Sign(attacker.SK, msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.writeFrame(&Message{Type: MsgKxAuth, KxSig: sig}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.readFrame(); err == nil {
+			t.Fatal("server accepted a KxAuth signed by the wrong key")
+		}
+	})
+
+	t.Run("foreign_transcript", func(t *testing.T) {
+		reg, newsuite := testRegistry(t)
+		srv, cancel := setUpServer(t, reg, newsuite, newMemChain(1))
+		defer cancel()
+
+		c, sh, raddr, rogueID := kxAwareDial(t, srv, reg, newsuite)
+
+		// Sign with the correct identity key but over a tampered transcript:
+		// this models a MITM splicing a different session's KX into the
+		// authenticated identity. Flip one transcript byte.
+		foreign := append([]byte(nil), c.sx.Transcript()...)
+		foreign[len(foreign)-1] ^= 0xff
+		msg := kxAuthMessage(foreign, raddr, sh.Address)
+		sig, err := newsuite().Sign(rogueID.SK, msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.writeFrame(&Message{Type: MsgKxAuth, KxSig: sig}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.readFrame(); err == nil {
+			t.Fatal("server accepted a KxAuth over a spliced/foreign transcript")
+		}
+	})
+}

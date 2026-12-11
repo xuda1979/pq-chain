@@ -29,6 +29,28 @@ const (
 	SchemeMLDSA65 SignatureScheme = 2
 	// SchemeMLDSA87 is ML-DSA-87 (FIPS 204, NIST security level 5).
 	SchemeMLDSA87 SignatureScheme = 3
+	// SchemeSLHDSA128s is SLH-DSA-SHA2-128s (FIPS 205, NIST security
+	// level 1). It is the stateless hash-based dual family used for
+	// tip-of-chain verification hedging: its security rests on hash
+	// functions, not lattice structure, so a lattice cryptanalytic
+	// breakthrough against ML-DSA would not compromise it.
+	//
+	// Only the category-1 "s" (small) parameter set fits the consensus
+	// MaxSignatureSize of 8192 bytes (signature 7856 bytes); the other
+	// FIPS 205 parameter sets have signatures larger than the cap.
+	SchemeSLHDSA128s SignatureScheme = 4
+	// SchemeCompositeMLDSA87SLHDSA128s is a COMPOSITE (hybrid) signature:
+	// the AND of one lattice signature (ML-DSA-87, FIPS 204) and one
+	// hash-based signature (SLH-DSA-SHA2-128s, FIPS 205) over the same
+	// message. A composite signature verifies only if BOTH component
+	// signatures verify, so the account remains secure unless BOTH the
+	// lattice AND the hash-based hardness assumptions are broken at once.
+	// This is the strongest post-quantum posture: it removes the
+	// single-family dependence that an ML-DSA-only or SLH-DSA-only key
+	// carries. Encodings (see crypto/composite.go): the public key is
+	// ML-DSA-87 pk || SLH-DSA pk (2592||32 = 2624 bytes); the signature
+	// is ML-DSA-87 sig || SLH-DSA sig (4627||7856 = 12483 bytes).
+	SchemeCompositeMLDSA87SLHDSA128s SignatureScheme = 5
 )
 
 // String returns a human-readable name for the scheme.
@@ -40,6 +62,10 @@ func (s SignatureScheme) String() string {
 		return "ML-DSA-65"
 	case SchemeMLDSA87:
 		return "ML-DSA-87"
+	case SchemeSLHDSA128s:
+		return "SLH-DSA-SHA2-128s"
+	case SchemeCompositeMLDSA87SLHDSA128s:
+		return "COMPOSITE-ML-DSA-87+SLH-DSA-SHA2-128s"
 	default:
 		return fmt.Sprintf("unknown(%d)", uint8(s))
 	}

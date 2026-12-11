@@ -264,6 +264,10 @@ func (c *Client) call(method string, params any, result any) error {
 			return err
 		}
 		rawParams = b
+		// F4 hygiene (see crypto.Wipe): the marshaled params may image key
+		// material (SignParams carries the private key as base64 JSON).
+		// The frame is encoded below; zeroize this transient image on exit.
+		defer clear(b)
 	}
 	if err := c.conn.SetDeadline(time.Now().Add(CallTimeout)); err != nil {
 		return fmt.Errorf("plugin: %s: %w", method, err)
@@ -275,6 +279,10 @@ func (c *Client) call(method string, params any, result any) error {
 	if err := c.dec.Decode(&resp); err != nil {
 		return fmt.Errorf("plugin: read %s: %w", method, err)
 	}
+	// F4 hygiene: on a successful decode the raw result may image key
+	// material (KeyPairResult carries the private key as base64 JSON).
+	// Registered before the id/error checks so every late exit wipes it.
+	defer clear(resp.Result)
 	if resp.ID != id {
 		return fmt.Errorf("plugin: %s response id mismatch", method)
 	}

@@ -86,6 +86,8 @@ func TestProtocolRoundTrip(t *testing.T) {
 	}
 
 	msg := []byte("post-quantum message")
+	skBefore := bytes.Clone(sk)
+	msgBefore := bytes.Clone(msg)
 	sig, err := client.Sign(sk, msg)
 	if err != nil {
 		t.Fatalf("sign: %v", err)
@@ -96,6 +98,32 @@ func TestProtocolRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(sig, want) {
 		t.Fatal("fake signature mismatch")
+	}
+	// F4 hygiene contract: the transport wipes its own decoded/image
+	// copies of key material, never the caller's. The caller's key and
+	// message must be byte-for-byte intact after the RPC.
+	if !bytes.Equal(sk, skBefore) {
+		t.Fatal("client key modified by sign RPC")
+	}
+	if !bytes.Equal(msg, msgBefore) {
+		t.Fatal("message modified by sign RPC")
+	}
+
+	// A second keygen proves the server's post-frame clear of its
+	// generated copy never corrupts a previously returned key or the
+	// client's own decode.
+	pk2, sk2, err := client.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("second keygen: %v", err)
+	}
+	if len(pk2) != 32 || len(sk2) != 32 {
+		t.Fatalf("second key sizes: pk=%d sk=%d", len(pk2), len(sk2))
+	}
+	if bytes.Equal(sk, sk2) {
+		t.Fatal("two keygens returned identical private keys")
+	}
+	if !bytes.Equal(sk, skBefore) {
+		t.Fatal("first client key corrupted after second keygen")
 	}
 }
 

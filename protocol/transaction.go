@@ -50,8 +50,10 @@ var ErrWrongSender = errors.New("protocol: signer does not match sender address"
 var ErrInvalidField = errors.New("protocol: invalid field value")
 
 // MaxSignatureSize bounds any on-chain signature (ML-DSA-87 max is 4627
-// bytes; the cap leaves headroom for future schemes). Consensus limit.
-const MaxSignatureSize = 8192
+// bytes; the composite ML-DSA-87 + SLH-DSA-128s hedge is 12483 bytes,
+// 4627+7856). The cap leaves headroom above the largest supported scheme.
+// Consensus limit.
+const MaxSignatureSize = 16384
 
 // MaxPayloadSize bounds transaction payloads (e.g. registered public keys,
 // whose largest encoding is ML-DSA-87 at 2592 bytes). Consensus limit.
@@ -109,7 +111,7 @@ func (t *Transaction) Unmarshal(data []byte) error {
 	}
 	t.SigScheme = SignatureScheme(scheme)
 	switch t.SigScheme {
-	case SchemeMLDSA44, SchemeMLDSA65, SchemeMLDSA87:
+	case SchemeMLDSA44, SchemeMLDSA65, SchemeMLDSA87, SchemeSLHDSA128s, SchemeCompositeMLDSA87SLHDSA128s:
 	default:
 		return fmt.Errorf("%w: unknown signature scheme %d", ErrInvalidField, uint8(t.SigScheme))
 	}
@@ -154,6 +156,16 @@ func (t *Transaction) SignBytes() []byte {
 // Hash returns the transaction hash (of the full signed encoding).
 func (t *Transaction) Hash() Hash {
 	return HashBytes(t.Marshal())
+}
+
+// encodedSize returns exactly the number of bytes Marshal would produce,
+// computed from the canonical field widths without allocating the encoding.
+// Kept in lockstep with Marshal: any change there must change this too.
+func (t *Transaction) encodedSize() int {
+	// Sender(32) Nonce(8) Kind(1) To(32) Amount(8) Fee(8)
+	// Payload: len-prefix(4)+len  SigScheme(1)  Signature: len-prefix(4)+len
+	return AddressSize + 8 + 1 + AddressSize + 8 + 8 +
+		4 + len(t.Payload) + 1 + 4 + len(t.Signature)
 }
 
 // MaxHeaderSize bounds a marshaled header (proposer signatures are covered

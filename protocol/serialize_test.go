@@ -86,6 +86,55 @@ func TestComputeTxRoot(t *testing.T) {
 	}
 }
 
+// TestComputeTxRootNoOddDuplicationMalleability pins the RFC 6962 fix for the
+// Bitcoin-style odd-node-duplication defect (CVE-2012-2459 class): under the
+// old scheme [A,B,C] and [A,B,C,C] hashed to the SAME root, so two distinct
+// serialized blocks could share one header hash. The header commits to TxRoot
+// but not to the transaction count, so that ambiguity would break the
+// block-hash==header-hash==contents invariant the sync/durability layers rely
+// on. RFC 6962 leaf/node domain separation plus split-at-power-of-two makes
+// every transaction-list length a distinct tree shape, so no two different
+// transaction lists can collide.
+func TestComputeTxRootNoOddDuplicationMalleability(t *testing.T) {
+	mk := func(n int) []*Transaction {
+		txs := make([]*Transaction, n)
+		for i := 0; i < n; i++ {
+			txs[i] = &Transaction{Nonce: uint64(i + 1), Kind: TxTransfer, Amount: 1, Fee: 1, SigScheme: SchemeMLDSA44}
+		}
+		return txs
+	}
+	// The exact historical collision: 3 txs vs the same 3 with the last
+	// duplicated (a 4-tx block).
+	base := mk(3)
+	three := (&Block{Transactions: base}).ComputeTxRoot()
+	withDup := (&Block{Transactions: append(append([]*Transaction{}, base...), base[2])}).ComputeTxRoot()
+	if three == withDup {
+		t.Fatal("tx root collision: [A,B,C] and [A,B,C,C] share a root (odd-duplication malleability)")
+	}
+
+	// Broader: every prefix of a fixed sequence, and that sequence with its
+	// last element duplicated, must have distinct roots — the tree shape is a
+	// function of the length alone.
+	seq := mk(9)
+	seen := make(map[Hash]int)
+	for n := 1; n <= len(seq); n++ {
+		r := (&Block{Transactions: seq[:n]}).ComputeTxRoot()
+		if prev, ok := seen[r]; ok {
+			t.Fatalf("tx root collision between length %d and %d", prev, n)
+		}
+		seen[r] = n
+	}
+
+	// A leaf must not be confused with an internal node: a two-tx block whose
+	// two txs are equal must not collide with a one-tx block of that tx.
+	one := (&Block{Transactions: mk(1)}).ComputeTxRoot()
+	twoSame := base[:1]
+	two := (&Block{Transactions: append(append([]*Transaction{}, twoSame...), twoSame[0])}).ComputeTxRoot()
+	if one == two {
+		t.Fatal("tx root collision: 1-tx block equals 2-tx block of the same tx (leaf/node domain confusion)")
+	}
+}
+
 func TestBlockRoundTrip(t *testing.T) {
 	b := &Block{
 		Header: BlockHeader{

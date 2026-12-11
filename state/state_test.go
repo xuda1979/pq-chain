@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -142,6 +143,68 @@ func TestNonceReplayProtection(t *testing.T) {
 	if _, err := s.ApplyTransaction(tx2); err == nil {
 		t.Fatal("gapped nonce accepted")
 	}
+}
+
+// TestEconomicGuards pins the consensus accounting invariants that a
+// production chain must never violate: a sender cannot spend more than it
+// holds, a credit cannot overflow uint64 (which would silently forge or
+// destroy tokens), and an unstake cannot exceed the staked amount. These are
+// the value-safety guards; a regression here is token forgery or underflow.
+func TestEconomicGuards(t *testing.T) {
+	t.Run("overspend_transfer", func(t *testing.T) {
+		s, _, suite, _, sk := newTestChain(t)
+		sender := senderAddr(t, s)
+		recipient := protocol.Address{9}
+		s.Accounts[recipient] = &Account{}
+		bal := s.Accounts[sender].Balance
+		// Amount exceeds balance (fee alone is covered, so the failure is
+		// specifically the amount check).
+		tx := signedTx(t, suite, sk, sender, 0, protocol.TxTransfer, recipient, bal+1, BaseFee)
+		if _, err := s.ApplyTransaction(tx); !errors.Is(err, ErrInsufficientBalance) {
+			t.Fatalf("overspend: got %v, want ErrInsufficientBalance", err)
+		}
+		// Parent state must be untouched after a rejected tx.
+		if s.Accounts[sender].Balance != bal || s.Accounts[sender].Nonce != 0 {
+			t.Fatal("rejected overspend mutated parent state")
+		}
+	})
+
+	t.Run("fee_exceeds_balance", func(t *testing.T) {
+		s, _, suite, _, sk := newTestChain(t)
+		sender := senderAddr(t, s)
+		s.Accounts[sender].Balance = BaseFee - 1 // cannot even pay the fee
+		tx := signedTx(t, suite, sk, sender, 0, protocol.TxTransfer, protocol.Address{9}, 0, BaseFee)
+		if _, err := s.ApplyTransaction(tx); !errors.Is(err, ErrInsufficientBalance) {
+			t.Fatalf("fee over balance: got %v, want ErrInsufficientBalance", err)
+		}
+	})
+
+	t.Run("credit_overflow_forges_nothing", func(t *testing.T) {
+		s, _, suite, _, sk := newTestChain(t)
+		sender := senderAddr(t, s)
+		recipient := protocol.Address{9}
+		// Recipient sits one below the uint64 max; any nonzero credit overflows.
+		s.Accounts[recipient] = &Account{Balance: ^uint64(0) - 1}
+		before := s.Accounts[recipient].Balance
+		tx := signedTx(t, suite, sk, sender, 0, protocol.TxTransfer, recipient, 2, BaseFee)
+		if _, err := s.ApplyTransaction(tx); !errors.Is(err, ErrOverflow) {
+			t.Fatalf("overflow credit: got %v, want ErrOverflow", err)
+		}
+		if s.Accounts[recipient].Balance != before {
+			t.Fatal("recipient balance changed despite overflow rejection")
+		}
+	})
+
+	t.Run("unstake_over_stake", func(t *testing.T) {
+		s, _, suite, _, sk := newTestChain(t)
+		sender := senderAddr(t, s)
+		// Give the sender some stake, then try to unstake more than staked.
+		s.Accounts[sender].Staked = MinStake
+		tx := signedTx(t, suite, sk, sender, 0, protocol.TxUnstake, protocol.Address{}, MinStake+1, BaseFee)
+		if _, err := s.ApplyTransaction(tx); !errors.Is(err, ErrInsufficientStake) {
+			t.Fatalf("over-unstake: got %v, want ErrInsufficientStake", err)
+		}
+	})
 }
 
 func TestStakeUnstakeUnbonding(t *testing.T) {
@@ -634,7 +697,10 @@ func TestApplyBlockManySenders(t *testing.T) {
 	s.LastBlockHash = parent.Hash()
 	s.Height = 1
 
-	const senders = 200
+	// 90 senders × 3 txs stays under protocol.MaxBlockSize (1 MiB); each
+	// ML-DSA-65-signed tx is ~3.4 KiB, so a larger block could never be
+	// carried on the wire and is now correctly rejected by ApplyBlock.
+	const senders = 90
 	const perSender = 3
 	const amount = 5
 	const fee = 2 * BaseFee
@@ -784,6 +850,140 @@ func TestTotalSupplyConservation(t *testing.T) {
 	burned := 5 * BaseFee
 	if after := s.TotalSupply(); after != before-burned {
 		t.Fatalf("supply: before=%d after=%d want=%d", before, after, before-burned)
+	}
+}
+
+// TestSignBytesBindsEveryField is the negative control for transaction
+// signature coverage: take one validly-signed transaction and confirm that
+// changing ANY single consensus-mutable field while keeping the original
+// signature makes verification fail. If SignBytes omitted a field, an
+// attacker could take a victim's signed transaction and swap that field
+// (e.g. redirect the recipient, inflate the amount) and the signature would
+// still verify. Each subtest mutates exactly one field.
+func TestSignBytesBindsEveryField(t *testing.T) {
+	s, reg, suite, _, sk := newTestChain(t)
+	sender := senderAddr(t, s)
+	recipient := protocol.Address{9}
+	s.Accounts[recipient] = &Account{}
+
+	base := signedTx(t, suite, sk, sender, 0, protocol.TxTransfer, recipient, MinStake, BaseFee)
+	base.Payload = []byte("payload-v1")
+	// Re-sign after setting a non-empty payload so the baseline is valid.
+	sig, err := suite.Sign(sk, base.SignBytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.Signature = sig
+
+	if err := VerifyTransaction(s, reg, base); err != nil {
+		t.Fatalf("baseline valid tx rejected: %v", err)
+	}
+
+	// clone returns a deep copy so mutating one field leaves the others
+	// (and the original signature) intact.
+	clone := func() *protocol.Transaction {
+		c := *base
+		c.Payload = append([]byte(nil), base.Payload...)
+		c.Signature = append([]byte(nil), base.Signature...)
+		return &c
+	}
+
+	mutations := []struct {
+		name   string
+		mutate func(*protocol.Transaction)
+	}{
+		{"sender", func(tx *protocol.Transaction) { tx.Sender[0] ^= 0xff }},
+		{"nonce", func(tx *protocol.Transaction) { tx.Nonce++ }},
+		{"kind", func(tx *protocol.Transaction) { tx.Kind = protocol.TxStake }},
+		{"to", func(tx *protocol.Transaction) { tx.To[0] ^= 0xff }},
+		{"amount", func(tx *protocol.Transaction) { tx.Amount++ }},
+		{"fee", func(tx *protocol.Transaction) { tx.Fee++ }},
+		{"payload", func(tx *protocol.Transaction) { tx.Payload = []byte("payload-v2") }},
+		{"scheme", func(tx *protocol.Transaction) { tx.SigScheme = protocol.SchemeMLDSA87 }},
+	}
+
+	for _, m := range mutations {
+		t.Run(m.name, func(t *testing.T) {
+			tx := clone()
+			m.mutate(tx)
+			// The signature bytes are untouched; only the signed content
+			// changed. Verification must reject.
+			if bytes.Equal(tx.Signature, base.Signature) != true {
+				t.Fatal("harness error: signature was mutated")
+			}
+			if err := VerifyTransaction(s, reg, tx); err == nil {
+				t.Fatalf("signature verified after mutating %q — field is not bound by SignBytes", m.name)
+			}
+		})
+	}
+
+	// The unmutated clone must still verify: proves the mutations, not the
+	// clone harness, cause the rejection.
+	if err := VerifyTransaction(s, reg, clone()); err != nil {
+		t.Fatalf("unmutated clone rejected: %v", err)
+	}
+}
+
+// TestHeaderSignBytesBindsEveryField is the mirror negative control for the
+// proposer/header signature. A header signature that omitted a field would
+// let a proposer's valid signature be reused on a block with a mutated
+// Height/PrevHash/TxRoot/Proposer/Timestamp/Version — e.g. re-pointing a
+// signed header at a different parent or transaction set. The test signs one
+// valid header, then for each consensus field copies the header, mutates
+// exactly that field, keeps the original ProposerSig, and asserts
+// verifyHeader rejects it. verifyHeader is called directly so block-level
+// checks (height linkage, timestamp window) cannot mask a signature gap.
+func TestHeaderSignBytesBindsEveryField(t *testing.T) {
+	s, reg, suite, _, _ := newTestChain(t)
+	proposer, proposerSK := newStakedProposer(t, s, suite)
+
+	base := &protocol.BlockHeader{
+		Version:   1,
+		Height:    2,
+		Timestamp: 1730000000000,
+		PrevHash:  protocol.Hash{1},
+		TxRoot:    protocol.Hash{2},
+		Proposer:  proposer,
+	}
+	signBlock(t, suite, proposerSK, base)
+
+	if err := verifyHeader(s, reg, base); err != nil {
+		t.Fatalf("baseline valid header rejected: %v", err)
+	}
+
+	clone := func() *protocol.BlockHeader {
+		c := *base
+		c.ProposerSig = append([]byte(nil), base.ProposerSig...)
+		return &c
+	}
+
+	mutations := []struct {
+		name   string
+		mutate func(*protocol.BlockHeader)
+	}{
+		{"version", func(h *protocol.BlockHeader) { h.Version = 2 }},
+		{"height", func(h *protocol.BlockHeader) { h.Height++ }},
+		{"timestamp", func(h *protocol.BlockHeader) { h.Timestamp++ }},
+		{"prevhash", func(h *protocol.BlockHeader) { h.PrevHash[0] ^= 0xff }},
+		{"txroot", func(h *protocol.BlockHeader) { h.TxRoot[0] ^= 0xff }},
+		{"proposer", func(h *protocol.BlockHeader) { h.Proposer[0] ^= 0xff }},
+	}
+
+	for _, m := range mutations {
+		t.Run(m.name, func(t *testing.T) {
+			h := clone()
+			m.mutate(h)
+			if !bytes.Equal(h.ProposerSig, base.ProposerSig) {
+				t.Fatal("harness error: signature was mutated")
+			}
+			if err := verifyHeader(s, reg, h); err == nil {
+				t.Fatalf("header signature verified after mutating %q — field is not bound by SignBytes", m.name)
+			}
+		})
+	}
+
+	if err := verifyHeader(s, reg, clone()); err != nil {
+		t.Fatalf("unmutated header clone rejected: %v", err)
 	}
 }
 

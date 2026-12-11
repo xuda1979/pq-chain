@@ -87,6 +87,18 @@ func Serve(handler Handler) error {
 		if err := enc.Encode(resp); err != nil {
 			return fmt.Errorf("plugin: write: %w", err)
 		}
+		// F4 hygiene (see crypto.Wipe): resp.Result may image key material
+		// (a keygen response carries the new private key as base64 JSON).
+		// The frame has been encoded; zeroize the image before the loop
+		// iteration drops it. nil resp.Result is a no-op.
+		clear(resp.Result)
+		// The fresh key generated for a keygen request is likewise a
+		// transport-owned working copy: zeroize it now that its response
+		// frame is on the wire (json.Marshal copied the bytes, so the
+		// client's decoded copy is unaffected).
+		if kpr, ok := result.(KeyPairResult); ok {
+			clear(kpr.PrivateKey)
+		}
 	}
 }
 
@@ -120,6 +132,10 @@ func dispatch(h Handler, req Request) (any, error) {
 				return nil, fmt.Errorf("bad sign params: %w", err)
 			}
 		}
+		// F4 hygiene (see crypto.Wipe): p.PrivateKey is dispatch's own
+		// decoded working copy; zeroize it once the signature is made.
+		t := p.PrivateKey
+		defer func() { clear(t) }()
 		sig, err := h.Sign(p.PrivateKey, p.Message)
 		if err != nil {
 			return nil, err

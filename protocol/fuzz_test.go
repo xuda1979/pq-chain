@@ -54,7 +54,7 @@ func FuzzTransactionRoundTripStability(f *testing.F) {
 		// only expected to succeed for valid ones.
 		s := SignatureScheme(scheme)
 		switch s {
-		case SchemeMLDSA44, SchemeMLDSA65, SchemeMLDSA87:
+		case SchemeMLDSA44, SchemeMLDSA65, SchemeMLDSA87, SchemeSLHDSA128s:
 		default:
 			t.Skip()
 		}

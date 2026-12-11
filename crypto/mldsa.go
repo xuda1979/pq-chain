@@ -85,9 +85,26 @@ func (s *MLDSASuite) Verify(pk PublicKey, msg, sig Signature) error {
 	return mldsa.Verify(pub, msg, sig, nil)
 }
 
-// PublicKeySize returns the raw public key size for a scheme (FIPS 204
-// parameter-set constants). Consensus code uses it to reject keys that
-// could never verify before they are committed to state.
+// validateKey checks pk is a well-formed ML-DSA public key for this
+// suite's parameter set (correct size and parseable). State transitions
+// use it so an account can never bind a key that would brick it.
+func (s *MLDSASuite) validateKey(pk PublicKey) error {
+	want, err := PublicKeySize(s.scheme)
+	if err != nil {
+		return err
+	}
+	if len(pk) != want {
+		return fmt.Errorf("%w: public key size %d, want %d", ErrInvalidKey, len(pk), want)
+	}
+	if _, err := mldsa.NewPublicKey(s.params, pk); err != nil {
+		return fmt.Errorf("%w: unparseable public key", ErrInvalidKey)
+	}
+	return nil
+}
+
+// PublicKeySize returns the raw public key size for a scheme (FIPS 204 /
+// FIPS 205 parameter-set constants). Consensus code uses it to reject
+// keys that could never verify before they are committed to state.
 func PublicKeySize(scheme protocol.SignatureScheme) (int, error) {
 	switch scheme {
 	case protocol.SchemeMLDSA44:
@@ -96,6 +113,10 @@ func PublicKeySize(scheme protocol.SignatureScheme) (int, error) {
 		return 1952, nil
 	case protocol.SchemeMLDSA87:
 		return 2592, nil
+	case protocol.SchemeSLHDSA128s:
+		return 2 * n128s, nil // SLH-DSA-SHA2-128s: seed || root
+	case CompositeSchemeMLDSA87SLHDSA128s:
+		return compositePkLen, nil // ML-DSA-87 pk || SLH-DSA-128s pk
 	default:
 		return 0, ErrUnsupportedScheme
 	}
@@ -106,21 +127,30 @@ func PublicKeySize(scheme protocol.SignatureScheme) (int, error) {
 // so an account can never register a key that would brick it (a malformed
 // key makes every future signature check fail, which is unrecoverable).
 func ValidatePublicKey(scheme protocol.SignatureScheme, pk PublicKey) error {
-	params, err := paramsFor(scheme)
-	if err != nil {
-		return err
+	switch scheme {
+	case protocol.SchemeMLDSA44, protocol.SchemeMLDSA65, protocol.SchemeMLDSA87:
+		params, err := paramsFor(scheme)
+		if err != nil {
+			return err
+		}
+		want, err := PublicKeySize(scheme)
+		if err != nil {
+			return err
+		}
+		if len(pk) != want {
+			return fmt.Errorf("%w: public key size %d, want %d", ErrInvalidKey, len(pk), want)
+		}
+		if _, err := mldsa.NewPublicKey(params, pk); err != nil {
+			return fmt.Errorf("%w: unparseable public key", ErrInvalidKey)
+		}
+		return nil
+	case protocol.SchemeSLHDSA128s:
+		return NewSLHDSA128s().validateKey(pk)
+	case CompositeSchemeMLDSA87SLHDSA128s:
+		return NewComposite().validateKey(pk)
+	default:
+		return ErrUnsupportedScheme
 	}
-	want, err := PublicKeySize(scheme)
-	if err != nil {
-		return err
-	}
-	if len(pk) != want {
-		return fmt.Errorf("%w: public key size %d, want %d", ErrInvalidKey, len(pk), want)
-	}
-	if _, err := mldsa.NewPublicKey(params, pk); err != nil {
-		return fmt.Errorf("%w: unparseable public key", ErrInvalidKey)
-	}
-	return nil
 }
 
 // KeyFingerprint gives a short human-checkable fingerprint of a public key,

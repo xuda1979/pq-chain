@@ -121,6 +121,87 @@ func TestMultiNodeSyncMesh(t *testing.T) {
 	}
 }
 
+// TestIncrementalCatchUpSync covers the steady-state behavior every running
+// node exercises: a node that is already at height N>0 catches up to a peer
+// at height M>N by syncing only heights N+1..M — not the whole chain. The
+// existing path tests all start from height 0 (fresh join); this drives the
+// Sync(localHeight>0) branch, including a small step so the delta spans
+// several header batches, and the already-current case where nothing is due.
+func TestIncrementalCatchUpSync(t *testing.T) {
+	reg, newsuite := testRegistry(t)
+
+	const total = 120
+	seedChain := newMemChain(total)
+	seedID, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedCfg := Config{Version: ProtocolVersion, Registry: reg, NewSuite: newsuite, Chain: seedChain}
+	seed, err := Listen(seedCfg, seedID, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seed.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go seed.Serve(ctx)
+
+	// catchUp dials the seed as a node that already holds blocks 1..have,
+	// runs Sync from that height with the given step, and returns the
+	// heights it fetched (which must be exactly have+1..seedHeight).
+	catchUp := func(have uint64, step uint32) ([]uint64, error) {
+		id, err := NewIdentity(newsuite())
+		if err != nil {
+			return nil, err
+		}
+		client := NewClient(Config{Version: ProtocolVersion, Registry: reg, NewSuite: newsuite, Chain: newMemChain(0)}, id)
+		peer, err := client.Dial(seed.Addr().String())
+		if err != nil {
+			return nil, fmt.Errorf("dial: %w", err)
+		}
+		defer peer.Close()
+		var got []uint64
+		_, err = Sync(peer, have, step, func(b *protocol.Block) error {
+			got = append(got, b.Header.Height)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return got, nil
+	}
+
+	// A node stuck at height 50 with a tiny step must receive exactly
+	// 51..120 in order, spanning multiple header batches (step=7).
+	got, err := catchUp(50, 7)
+	if err != nil {
+		t.Fatalf("catch-up from 50: %v", err)
+	}
+	wantLen := total - 50
+	if len(got) != wantLen {
+		t.Fatalf("catch-up from 50 fetched %d blocks, want %d", len(got), wantLen)
+	}
+	for i, h := range got {
+		if h != uint64(51+i) {
+			t.Fatalf("catch-up height[%d] = %d, want %d", i, h, 51+i)
+		}
+	}
+
+	// A node one block behind fetches exactly the single missing block.
+	if got, err := catchUp(total-1, MaxHeadersPerResponse); err != nil {
+		t.Fatalf("catch-up from %d: %v", total-1, err)
+	} else if len(got) != 1 || got[0] != total {
+		t.Fatalf("one-behind catch-up fetched %v, want [%d]", got, total)
+	}
+
+	// A node already current fetches nothing and returns its own height.
+	if got, err := catchUp(total, MaxHeadersPerResponse); err != nil {
+		t.Fatalf("already-current sync: %v", err)
+	} else if len(got) != 0 {
+		t.Fatalf("already-current node fetched %v, want none", got)
+	}
+}
+
 // TestSyncRejectsBrokenLinkage proves the sync path refuses a header
 // chain that does not link: a malicious peer serving fabricated headers
 // cannot push blocks through Sync.
@@ -167,6 +248,90 @@ func TestSyncRejectsBrokenLinkage(t *testing.T) {
 	}
 	if accepted > 10 {
 		t.Fatalf("sync applied %d blocks despite linkage break", accepted)
+	}
+}
+
+// headerBodyMismatchChain is a p2p.Chain that announces one set of headers
+// but returns a block whose HEADER differs from the announced header at a
+// chosen height — the header/body substitution a malicious peer attempts to
+// slip a different block past a header-first sync. Every other height is
+// served honestly.
+type headerBodyMismatchChain struct {
+	*memChain
+	mismatchAt uint64
+}
+
+func (c *headerBodyMismatchChain) Block(height uint64) (*protocol.Block, error) {
+	b, err := c.memChain.Block(height)
+	if err != nil {
+		return nil, err
+	}
+	if height == c.mismatchAt {
+		// Same body shape, but tamper the header so its hash no longer
+		// equals the header the peer announced via Headers().
+		alt := &protocol.Block{Header: b.Header, Transactions: b.Transactions}
+		alt.Header.Timestamp = b.Header.Timestamp + 1
+		return alt, nil
+	}
+	return b, nil
+}
+
+// TestSyncRejectsHeaderBodyMismatch proves header-first sync refuses a peer
+// that serves a valid header chain, then hands back a DIFFERENT block body at
+// a height (block.Header.Hash() != announced header hash). The substitution
+// is caught before any block past the lie is delivered, so a malicious peer
+// cannot smuggle an alternate block under a chain the follower already
+// validated header-by-header.
+func TestSyncRejectsHeaderBodyMismatch(t *testing.T) {
+	reg, newsuite := testRegistry(t)
+
+	const honest = 10
+	const lieAt = 5
+	chain := &headerBodyMismatchChain{memChain: newMemChain(honest), mismatchAt: lieAt}
+
+	id, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Version: ProtocolVersion, Registry: reg, NewSuite: newsuite, Chain: chain}
+	srv, err := Listen(cfg, id, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go srv.Serve(ctx)
+
+	clientID, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(cfg, clientID)
+	peer, err := client.Dial(srv.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+
+	var delivered []uint64
+	_, err = Sync(peer, 0, 20, func(b *protocol.Block) error {
+		delivered = append(delivered, b.Header.Height)
+		return nil
+	})
+	if err == nil {
+		t.Fatal("sync accepted a block whose header did not match the announced header")
+	}
+	// Blocks strictly before the lie are fine; the mismatched block and
+	// everything after it must never be delivered.
+	for _, h := range delivered {
+		if h >= lieAt {
+			t.Fatalf("sync delivered block %d at/after the header-body mismatch (height %d)", h, lieAt)
+		}
+	}
+	if len(delivered) != lieAt-1 {
+		t.Fatalf("sync delivered %d blocks, want exactly %d (heights 1..%d)",
+			len(delivered), lieAt-1, lieAt-1)
 	}
 }
 

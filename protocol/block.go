@@ -154,34 +154,82 @@ func (b *Block) Unmarshal(data []byte) error {
 	return nil
 }
 
-// ComputeTxRoot computes the Merkle root over the transaction hashes.
-// Blocks with zero transactions use the zero hash as their TxRoot.
+// MarshaledSize returns the exact byte length Marshal would produce, without
+// allocating the transaction encodings. It is kept byte-for-byte in lockstep
+// with Marshal (4-byte header length + header, 4-byte tx count, then a
+// 4-byte length prefix plus the encoding of each transaction). Consensus uses
+// it to enforce MaxBlockSize before O(n) per-transaction work, so a block that
+// is too big for the wire to carry can never be applied locally.
+func (b *Block) MarshaledSize() int {
+	size := 4 + len(b.Header.Marshal()) + 4
+	for _, tx := range b.Transactions {
+		size += 4 + tx.encodedSize()
+	}
+	return size
+}
+
+// Merkle domain-separation prefixes (RFC 6962, Certificate Transparency). A
+// leaf is H(0x00 || data) and an internal node is H(0x01 || left || right).
+// The distinct prefixes make a leaf hash and an internal-node hash live in
+// disjoint domains, and the split-at-largest-power-of-two-below-n recursion
+// gives every transaction-list LENGTH a distinct tree shape. Together these
+// make the transaction→root map injective: no two different transaction
+// lists can produce the same TxRoot.
+//
+// This deliberately departs from the Bitcoin odd-node-duplication scheme,
+// under which [A,B,C] and [A,B,C,C] hash to the SAME root (CVE-2012-2459
+// class). Because the header commits to TxRoot but not to the transaction
+// count, that ambiguity would let two distinct serialized blocks share one
+// header hash — breaking the block-hash==header-hash==contents invariant the
+// sync and durability layers rely on.
+const (
+	merkleLeafPrefix = 0x00
+	merkleNodePrefix = 0x01
+)
+
+// merkleLeaf hashes one transaction hash as an RFC 6962 leaf.
+func merkleLeaf(h Hash) Hash {
+	var b [1 + HashSize]byte
+	b[0] = merkleLeafPrefix
+	copy(b[1:], h[:])
+	return HashBytes(b[:])
+}
+
+// merkleCombine hashes two child roots as an RFC 6962 internal node.
+func merkleCombine(l, r Hash) Hash {
+	var b [1 + 2*HashSize]byte
+	b[0] = merkleNodePrefix
+	copy(b[1:1+HashSize], l[:])
+	copy(b[1+HashSize:], r[:])
+	return HashBytes(b[:])
+}
+
+// merkleRoot computes the RFC 6962 Merkle Tree Hash over non-empty leaves.
+// k = the largest power of two strictly less than n, so the tree shape is a
+// pure function of the leaf count.
+func merkleRoot(leaves []Hash) Hash {
+	if len(leaves) == 1 {
+		return merkleLeaf(leaves[0])
+	}
+	k := 1
+	for k<<1 < len(leaves) {
+		k <<= 1
+	}
+	return merkleCombine(merkleRoot(leaves[:k]), merkleRoot(leaves[k:]))
+}
+
+// ComputeTxRoot computes the RFC 6962 Merkle root over the transaction
+// hashes. Blocks with zero transactions use the zero hash as their TxRoot.
+// The construction is collision-free across different transaction lists: a
+// header's TxRoot uniquely commits to the exact sequence of transaction
+// hashes (and hence to the block's contents).
 func (b *Block) ComputeTxRoot() Hash {
 	if len(b.Transactions) == 0 {
 		return ZeroHash
 	}
-	level := make([]byte, 0, len(b.Transactions)*HashSize)
-	for _, tx := range b.Transactions {
-		h := tx.Hash()
-		level = append(level, h[:]...)
+	leaves := make([]Hash, len(b.Transactions))
+	for i, tx := range b.Transactions {
+		leaves[i] = tx.Hash()
 	}
-	for len(level) > HashSize {
-		var next []byte
-		for i := 0; i < len(level); i += 2 * HashSize {
-			var pair [2 * HashSize]byte
-			copy(pair[:HashSize], level[i:i+HashSize])
-			if i+HashSize < len(level) {
-				copy(pair[HashSize:], level[i+HashSize:i+2*HashSize])
-			} else {
-				// Odd node: duplicate the last hash (Bitcoin-style).
-				copy(pair[HashSize:], level[i:i+HashSize])
-			}
-			h := HashBytes(pair[:])
-			next = append(next, h[:]...)
-		}
-		level = next
-	}
-	var root Hash
-	copy(root[:], level)
-	return root
+	return merkleRoot(leaves)
 }

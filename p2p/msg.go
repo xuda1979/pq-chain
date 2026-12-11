@@ -30,10 +30,21 @@ const (
 	MsgGetBlock MessageType = 4
 	// MsgBlock replies with one full block.
 	MsgBlock MessageType = 5
+	// MsgKxAuth is the first frame exchanged over an encrypted session: an
+	// ML-DSA signature over the hybrid KX transcript, binding the ephemeral
+	// exchange to the peer identity verified in the opening handshake.
+	MsgKxAuth MessageType = 6
 )
 
 // ProtocolVersion is bumped when the wire encoding changes incompatibly.
-const ProtocolVersion = 1
+// Version 2 added the hybrid X25519+ML-KEM-1024 session encryption (the
+// opening identity handshake is unchanged; everything after it is
+// encrypted, and the KX transcript is bound to the identity signatures).
+const ProtocolVersion = 2
+
+// kxAuthPrefix domain-separates the byte string each peer signs when
+// binding the hybrid KX to its long-term ML-DSA identity.
+const kxAuthPrefix = "pq-kx-auth-v1:"
 
 // MaxHeadersPerResponse bounds a Headers message (chain-sync pacing).
 const MaxHeadersPerResponse = 2000
@@ -56,6 +67,9 @@ type Message struct {
 	BlockHeight uint64
 	// Block payload.
 	Block protocol.Block
+	// KxAuth payload: the sender's ML-DSA signature over the hybrid KX
+	// transcript (see exchangeKxAuth).
+	KxSig []byte
 }
 
 // Marshal encodes the message using canonical protocol encoding. Trailing
@@ -79,6 +93,8 @@ func (m *Message) Marshal() []byte {
 		b = protocol.PutUint64(b, m.BlockHeight)
 	case MsgBlock:
 		b = protocol.PutBytes(b, m.Block.Marshal())
+	case MsgKxAuth:
+		b = protocol.PutBytes(b, m.KxSig)
 	}
 	return b
 }
@@ -141,6 +157,10 @@ func (m *Message) Unmarshal(data []byte) error {
 			return err
 		}
 		if err := m.Block.Unmarshal(raw); err != nil {
+			return err
+		}
+	case MsgKxAuth:
+		if m.KxSig, err = r.Bytes(); err != nil {
 			return err
 		}
 	default:

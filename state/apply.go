@@ -175,6 +175,17 @@ func ApplyBlock(parent *State, reg *crypto.Registry, block *protocol.Block) (*St
 		return nil, fmt.Errorf("state: block has %d transactions, limit %d",
 			len(block.Transactions), protocol.MaxBlockTransactions)
 	}
+	// Marshaled-size limit: consensus and the wire must agree on the maximum
+	// block size. The p2p MsgBlock envelope decodes the block as one
+	// length-prefixed blob capped at protocol.MaxVarBytes (1 MiB), so a block
+	// larger than that can be applied here but can never be served to or
+	// received from any peer — a consensus/wire split. Reject it up front,
+	// before any O(n) hashing or signature work, so no node ever commits a
+	// block the network cannot carry.
+	if size := block.MarshaledSize(); size > protocol.MaxBlockSize {
+		return nil, fmt.Errorf("state: block size %d bytes exceeds limit %d",
+			size, protocol.MaxBlockSize)
+	}
 	if root := block.ComputeTxRoot(); !root.Equal(block.Header.TxRoot) {
 		return nil, fmt.Errorf("state: tx root mismatch at height %d", block.Header.Height)
 	}

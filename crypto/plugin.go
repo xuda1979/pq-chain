@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/xuda1979/pq-chain/protocol"
 )
 
 // PluginManifest describes an optional accelerated crypto plugin. The
@@ -26,6 +28,16 @@ type PluginManifest struct {
 	Binary string `json:"binary"`
 	// SHA256 is the hex-encoded SHA-256 of the binary, for integrity.
 	SHA256 string `json:"sha256"`
+	// ReleaseScheme, when non-zero, selects the PQC (FIPS 204/205)
+	// algorithm whose key produced binary.sig. Absent (zero) means the
+	// package is signed with the classic Ed25519 fleet key over the
+	// SHA-256 digest below.
+	ReleaseScheme protocol.SignatureScheme `json:"release_scheme,omitempty"`
+	// ReleasePubKey is the hex-encoded raw public key of the PQC
+	// release-signing key that produced binary.sig. Required (with
+	// ReleaseScheme) for PQC-signed packages; absent for Ed25519 ones.
+	// The loader only trusts keys it has been configured with.
+	ReleasePubKey string `json:"release_pubkey,omitempty"`
 }
 
 // ErrPluginNotFound is returned when a manifest or binary is missing.

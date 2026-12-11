@@ -166,3 +166,58 @@ func TestLockedByAnotherOpen(t *testing.T) {
 		t.Fatalf("second open: want ErrLocked, got %v", err)
 	}
 }
+
+// TestAppendAfterReopenKeepsJournalContiguous guards the restart-append path:
+// recover() rebuilds the index via ReadAt and never moves the file cursor, so
+// Append must write at the tracked appendOff (WriteAt) rather than relying on
+// the descriptor position. Before the fix, a reopen-then-append wrote the new
+// record at offset 0, overwriting earlier blocks and corrupting the journal.
+func TestAppendAfterReopenKeepsJournalContiguous(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for h := uint64(1); h <= 2; h++ {
+		if err := s.Append(testBlock(h)); err != nil {
+			t.Fatalf("append %d: %v", h, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// Restart: reopen, confirm recovered height, then append the next block.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if s2.Height() != 2 {
+		t.Fatalf("height after reopen: want 2, got %d", s2.Height())
+	}
+	if err := s2.Append(testBlock(3)); err != nil {
+		t.Fatalf("append after reopen: %v", err)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatalf("close2: %v", err)
+	}
+
+	// Third open must reconstruct all three contiguous heights, none clobbered.
+	s3, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen after append: journal corrupted: %v", err)
+	}
+	defer s3.Close()
+	if s3.Height() != 3 {
+		t.Fatalf("height after third open: want 3, got %d", s3.Height())
+	}
+	for h := uint64(1); h <= 3; h++ {
+		b, err := s3.Get(h)
+		if err != nil {
+			t.Fatalf("get %d: %v", h, err)
+		}
+		if b.Header.Height != h {
+			t.Fatalf("get %d returned height %d", h, b.Header.Height)
+		}
+	}
+}
