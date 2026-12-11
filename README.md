@@ -44,9 +44,13 @@ consensus path.
 
 ```
 protocol/   canonical types: block, transaction, hashing, serialization
-crypto/     signer/verifier interfaces, ML-DSA suites, plugin loader
+crypto/     PQ suites (ML-DSA-44/65/87, SLH-DSA-SHA2-128s, composite
+            ML-DSA-87 ∧ SLH-DSA-128s), hybrid X25519+ML-KEM-1024 session
+            transport, plugin loader, key wipe
 plugin/     node⇄plugin wire protocol (client and server side)
+p2p/        hybrid-handshake transport, header-first chain sync
 state/      account state machine, staking, tx/block application, fees
+store/      append-only block journal (crash-safe, flock writer exclusion)
 ```
 
 ## Status & roadmap
@@ -55,15 +59,21 @@ state/      account state machine, staking, tx/block application, fees
 |---|---|
 | Canonical protocol (serialization, hashing, Merkle) | ✅ tested |
 | ML-DSA verification (44/65/87) | ✅ tested, consensus-critical |
+| SLH-DSA (FIPS 205) verification + signing | ✅ tested |
+| Composite hybrid signatures (ML-DSA-87 ∧ SLH-DSA-128s) | ✅ tested |
 | Reference signer (network works with zero closed source) | ✅ tested |
-| State machine, staking, key rotation | ✅ tested |
+| State machine, staking, key rotation, nonce replay protection | ✅ tested |
+| P2P: hybrid X25519+ML-KEM-1024 handshake, authenticated KX, sync | ✅ tested (multi-node e2e over TCP) |
+| Persistence: crash-safe journal, flock writer exclusion, replay | ✅ tested |
+| Adversarial / hostile-peer behavior, fuzzing | ✅ tested (`-race`, fuzz decoders) |
 | Plugin ABI + signed-plugin loader | ✅ tested (subprocess round-trip) |
-| P2P networking / persistence / testnet | 🚧 under development |
-| Security audit | 🔜 scheduled before mainnet |
+| Public testnet | 🚧 next |
+| Third-party security audit | 🔜 scheduled before mainnet |
 
-The current mainnet-facing gap is the network layer. This repository
-contains everything needed to *define and validate* the chain; P2P
-transport, storage, and a public testnet are the active build target.
+This repository defines, validates, transports and persists the chain:
+P2P sync, crash-safe storage and adversarial multi-node behavior are
+tested on this machine. What remains before mainnet is a public testnet
+and an independent third-party audit (see Security policy).
 
 ## Why PQ Chain
 
