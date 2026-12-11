@@ -251,6 +251,28 @@ func TestHandshakeAndRoundTrip(t *testing.T) {
 	}
 }
 
+// TestCloseWipesSessionKeys proves Transport.Close zeroes the per-direction
+// AEAD keys, so session key material does not linger in the heap after a
+// connection ends. Contributing evidence for the objective's "key wipe
+// wired" claim: without this, a process that closes a session still holds
+// its keys in memory (e.g. in a core dump or after memory reuse), and a
+// later compromise could decrypt past traffic the peer believes is gone
+// once the session is closed.
+func TestCloseWipesSessionKeys(t *testing.T) {
+	clientT, _, _, _ := newSession(t)
+	// Precondition: keys are live before Close.
+	if clientT.sendKey == ([sessionKeyLen]byte{}) || clientT.recvKey == ([sessionKeyLen]byte{}) {
+		t.Fatal("precondition: session keys already zero before Close")
+	}
+	clientT.Close()
+	if clientT.sendKey != ([sessionKeyLen]byte{}) {
+		t.Fatal("Close did not wipe sendKey")
+	}
+	if clientT.recvKey != ([sessionKeyLen]byte{}) {
+		t.Fatal("Close did not wipe recvKey")
+	}
+}
+
 // TestWriteFrameConcurrentNonceSafety proves that concurrent WriteFrame
 // callers on one Transport never reuse a (key, nonce) pair. Before the
 // fix, the send sequence was read and the AEAD seal performed outside the
