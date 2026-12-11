@@ -1,7 +1,10 @@
-// Package store persists the canonical chain: an append-only block journal
-// plus periodic state snapshots. Nodes replay the journal through the
-// open-source state machine (state.ApplyBlock) to reconstruct any height,
-// then speed up restart by loading the latest snapshot.
+// Package store persists the canonical chain as an append-only block journal.
+// Nodes replay the journal through the open-source state machine
+// (state.ApplyBlock) to reconstruct any height; restart cost is one full
+// deterministic replay, which is what makes recovery consensus-safe (every
+// node recomputes state from the same bytes). There is no snapshot cache:
+// adding one would be a pure performance optimization and must never change
+// the resulting state, so it is deliberately out of scope here.
 //
 // Layout under dir:
 //
