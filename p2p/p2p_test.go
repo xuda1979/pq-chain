@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -726,4 +727,42 @@ func TestKxAuthBindingRejectsSplice(t *testing.T) {
 			t.Fatal("server accepted a KxAuth over a spliced/foreign transcript")
 		}
 	})
+}
+
+// blockingWriteConn is a net.Conn whose Write simulates a peer that never
+// drains its receive window, and records whether a write deadline was set.
+type blockingWriteConn struct {
+	net.Conn
+	deadlineSet bool
+}
+
+func (b *blockingWriteConn) SetWriteDeadline(t time.Time) error {
+	b.deadlineSet = true
+	return b.Conn.SetWriteDeadline(t)
+}
+
+func (b *blockingWriteConn) Write(p []byte) (int, error) {
+	// Emulate a full send window: the write would block. A deadline-bounded
+	// writeRaw still sets the deadline before writing, so the write returns.
+	time.Sleep(50 * time.Millisecond)
+	return 0, errors.New("would block: peer not reading")
+}
+
+// TestWriteRawSetsHandshakeWriteDeadline is the regression for the slowloris
+// gap: the opening plaintext handshake write (writeRaw) must apply a write
+// deadline so a peer that never drains its receive window cannot block the
+// server handshake forever and hold a MaxConns slot. Before the fix writeRaw
+// wrote with no deadline, so enough stalled peers exhausted the accept cap.
+func TestWriteRawSetsHandshakeWriteDeadline(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	bw := &blockingWriteConn{Conn: client}
+	if err := newConn(bw).writeRaw([]byte("handshake")); err == nil {
+		t.Fatal("writeRaw returned nil despite a non-reading peer")
+	}
+	if !bw.deadlineSet {
+		t.Fatal("writeRaw did not set a write deadline; a stalled peer could block the handshake indefinitely")
+	}
 }

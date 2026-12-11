@@ -33,10 +33,12 @@ const (
 	// handshakeTimeout bounds the exchange of opening handshakes.
 	handshakeTimeout = 15 * time.Second
 
-	// readTimeout is applied per frame so a stalled peer is shed.
-	readTimeout = 60 * time.Second
-
-	// writeTimeout bounds a single send.
+	// writeTimeout bounds the opening plaintext handshake write. Without it a
+	// peer that connects and never drains its receive window blocks the
+	// server's writeRaw indefinitely while holding a MaxConns slot, so enough
+	// such peers exhaust the accept cap (slowloris). The encrypted frame path
+	// applies its own per-frame read/write deadlines inside crypto.Transport
+	// (frameReadTimeout/frameWriteTimeout).
 	writeTimeout = 30 * time.Second
 
 	// dialTimeout bounds an outbound connection.
@@ -150,8 +152,13 @@ func (io *connIO) Flush() error                       { return io.c.w.Flush() }
 func (io *connIO) SetReadDeadline(t time.Time) error  { return io.c.nc.SetReadDeadline(t) }
 func (io *connIO) SetWriteDeadline(t time.Time) error { return io.c.nc.SetWriteDeadline(t) }
 
-// writeRaw sends a length-prefixed blob (handshake stage).
+// writeRaw sends a length-prefixed blob (handshake stage). It applies a
+// write deadline so a peer that never drains its receive window cannot block
+// the handshake forever and starve the MaxConns accept cap (slowloris).
 func (c *conn) writeRaw(b []byte) error {
+	if err := c.nc.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return err
+	}
 	var lenBuf [4]byte
 	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(b)))
 	if _, err := c.w.Write(lenBuf[:]); err != nil {
