@@ -220,6 +220,71 @@ func TestSyncOverLoopback(t *testing.T) {
 // reappend is a no-op stub the test uses to keep memChain valid.
 func (m *memChain) reappend(n int) error { return nil }
 
+// TestConcurrentClientsFanInSoak is the production fan-in behavior: N
+// independent honest peers dial the same seed simultaneously over real TCP,
+// complete N separate hybrid-handshake + KX-auth sessions, and sync the full
+// chain concurrently. Every peer must converge on the exact same chain, in
+// order, exactly once. This exercises the concurrency class the F9
+// nonce-reuse fix protects (many writers, each on its own single-writer
+// Transport), the server's per-connection handler goroutines, and session
+// isolation — with -race it catches any shared-state or nonce-slot defect
+// that a single sequential client never touches.
+func TestConcurrentClientsFanInSoak(t *testing.T) {
+	reg, newsuite := testRegistry(t)
+	const chainLen = 40
+	const clients = 16
+
+	serverChain := newMemChain(chainLen)
+	srv, cancel := setUpServer(t, reg, newsuite, serverChain)
+	defer cancel()
+	addr := srv.Addr().String()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, clients)
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, err := NewIdentity(newsuite())
+			if err != nil {
+				errs <- err
+				return
+			}
+			client := NewClient(Config{Version: ProtocolVersion, Registry: reg, NewSuite: newsuite, Chain: newMemChain(0)}, id)
+			peer, err := client.Dial(addr)
+			if err != nil {
+				errs <- fmt.Errorf("dial: %w", err)
+				return
+			}
+			defer peer.Close()
+			var got []uint64
+			last, err := Sync(peer, 0, 7, func(b *protocol.Block) error {
+				got = append(got, b.Header.Height)
+				return nil
+			})
+			if err != nil {
+				errs <- fmt.Errorf("sync: %w", err)
+				return
+			}
+			if last != chainLen || len(got) != chainLen {
+				errs <- fmt.Errorf("synced to %d with %d blocks, want %d", last, len(got), chainLen)
+				return
+			}
+			for j, h := range got {
+				if h != uint64(j+1) {
+					errs <- fmt.Errorf("height %d out of order at %d", h, j)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent fan-in: %v", err)
+	}
+}
+
 // setUpServer starts a headless server with the given chain length and
 // returns it plus the cancel function for its Serve context.
 func setUpServer(t *testing.T, reg *crypto.Registry, newsuite func() crypto.Signer, chain *memChain) (*Server, context.CancelFunc) {
