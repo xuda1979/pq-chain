@@ -145,6 +145,90 @@ func TestMsgRoundTrip(t *testing.T) {
 	}
 }
 
+// TestMessageUnmarshalRejectsMalformed pins the strict-decoding rejections in
+// Message.Unmarshal. These are anti-malleability guards on hostile wire input:
+// any peer controls these bytes, so each malformed shape must be rejected
+// deterministically (not merely caught by fuzzing). A silent accept here would
+// let two distinct byte strings decode to the same message and break the
+// canonical-encoding assumption the rest of the protocol relies on.
+func TestMessageUnmarshalRejectsMalformed(t *testing.T) {
+	// Unknown message type.
+	if err := (&Message{}).Unmarshal([]byte{0xFF}); err == nil {
+		t.Fatal("unknown message type accepted")
+	}
+	// Trailing bytes after an otherwise valid message.
+	valid := (&Message{Type: MsgGetBlock, BlockHeight: 7}).Marshal()
+	if err := (&Message{}).Unmarshal(append(append([]byte(nil), valid...), 0x00)); !errors.Is(err, protocol.ErrTrailingBytes) {
+		t.Fatalf("trailing bytes: want ErrTrailingBytes, got %v", err)
+	}
+	// GetHeaders count of 0 and count above MaxHeadersPerResponse: both out of
+	// range. Build the raw wire form by hand (the Marshal path won't emit an
+	// invalid count).
+	mkGetHeaders := func(count uint32) []byte {
+		b := []byte{byte(MsgGetHeaders)}
+		b = protocol.PutUint64(b, 1)
+		b = protocol.PutUint32(b, count)
+		return b
+	}
+	if err := (&Message{}).Unmarshal(mkGetHeaders(0)); err == nil {
+		t.Fatal("GetHeaders count 0 accepted")
+	}
+	if err := (&Message{}).Unmarshal(mkGetHeaders(MaxHeadersPerResponse+1)); err == nil {
+		t.Fatal("GetHeaders count above limit accepted")
+	}
+	// Headers message announcing more than the per-response limit.
+	{
+		b := []byte{byte(MsgHeaders)}
+		b = protocol.PutUint32(b, MaxHeadersPerResponse+1)
+		if err := (&Message{}).Unmarshal(b); err == nil {
+			t.Fatal("Headers count above limit accepted")
+		}
+	}
+	// Truncated messages (missing required fields) must error, not panic.
+	for _, trunc := range [][]byte{
+		{byte(MsgHello)},           // missing Version+Height
+		{byte(MsgGetBlock)},        // missing BlockHeight
+		{byte(MsgBlock)},           // missing block body
+		{byte(MsgKxAuth)},          // missing signature bytes
+	} {
+		if err := (&Message{}).Unmarshal(trunc); err == nil {
+			t.Fatalf("truncated message %x accepted", trunc)
+		}
+	}
+}
+
+// TestHandshakeVerifyRejectsKeySizeMismatch pins the fast key-size guard in
+// Handshake.Verify: a handshake whose declared scheme expects a different
+// public-key length must be rejected up front, before any signature work, so a
+// peer cannot use a short/long key to probe verification behavior.
+func TestHandshakeVerifyRejectsKeySizeMismatch(t *testing.T) {
+	reg, newsuite := testRegistry(t)
+	suite := newsuite()
+	pk, _, err := suite.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := crypto.DeriveAddress(suite.Scheme(), pk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Correct size+key, but signature absent: rejected at the signature step,
+	// not the size step. This is the non-vacuous baseline for the size case.
+	h := &Handshake{Address: addr, Scheme: suite.Scheme(), PublicKey: pk}
+	if err := h.Verify(reg); err == nil {
+		t.Fatal("handshake with no signature accepted")
+	}
+	// Wrong key length for the declared scheme: rejected before Verify.
+	bad := &Handshake{Address: addr, Scheme: suite.Scheme(), PublicKey: pk[:len(pk)-1]}
+	err = bad.Verify(reg)
+	if err == nil {
+		t.Fatal("handshake with wrong-size key accepted")
+	}
+	if !bytes.Contains([]byte(err.Error()), []byte("key size")) {
+		t.Fatalf("wrong-size key rejected for wrong reason: %v", err)
+	}
+}
+
 func TestSyncOverLoopback(t *testing.T) {
 	reg, newsuite := testRegistry(t)
 
