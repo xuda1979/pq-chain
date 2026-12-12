@@ -596,6 +596,86 @@ func TestEnrollmentSelfCertifying(t *testing.T) {
 	}
 }
 
+// TestEnrollmentRequiresProofOfPossession pins the core ownership property
+// of the enrollment path: a self-certifying payload key (one whose derived
+// address equals the sender) is NOT sufficient to enroll. The signature must
+// verify UNDER THE PAYLOAD KEY, proving the enroller holds its private key.
+// Without this, an attacker who only knows a victim's PUBLIC key could submit
+// an enrollment carrying it and claim the victim's address, since DeriveAddress
+// is public. Here the payload key derives to the sender address (passes the
+// self-certifying check) but the signature is made with an unrelated key, so
+// verifyEnrollment must reject at the ownership check, not earlier.
+func TestEnrollmentRequiresProofOfPossession(t *testing.T) {
+	s, reg, _, _, _ := newTestChain(t)
+	victim := crypto.NewMLDSA65()
+	victimPK, _, err := victim.GenerateKeyPair() // victim's PUBLIC key (attacker knows it)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := crypto.DeriveAddress(protocol.SchemeMLDSA65, victimPK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Accounts[addr] = &Account{Balance: 100 * MinStake} // fund, not registered
+
+	// Attacker holds a different key pair and signs the enrollment with it.
+	attacker := crypto.NewMLDSA65()
+	_, attackerSK, err := attacker.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enroll := &protocol.Transaction{
+		Sender: addr, Nonce: 0, Kind: protocol.TxRegisterKey,
+		Fee: BaseFee, Payload: victimPK, SigScheme: protocol.SchemeMLDSA65,
+	}
+	if sig, err := attacker.Sign(attackerSK, enroll.SignBytes()); err != nil {
+		t.Fatal(err)
+	} else {
+		enroll.Signature = sig
+	}
+
+	// The payload self-certifies (addr matches), so this must be rejected by
+	// the ownership verify, not by the address check. Confirm it is not
+	// ErrKeyMismatch to prove the ownership branch is the one exercised.
+	if err := VerifyTransaction(s, reg, enroll); err == nil {
+		t.Fatal("enrollment accepted without proof of possession of the payload key")
+	} else if errors.Is(err, ErrKeyMismatch) {
+		t.Fatalf("rejected for wrong reason (ErrKeyMismatch); want ownership-verify failure: %v", err)
+	}
+
+	// The consensus entry point is ApplyBlock, which calls VerifyTransaction
+	// on every transaction before applying it (ApplyTransaction alone is an
+	// accounting-only primitive that trusts its caller to have verified). A
+	// block carrying this possession-less enrollment must be rejected, and
+	// the account must not become registered.
+	s2, reg2, suite, _, _ := newTestChain(t)
+	proposer, proposerSK := newStakedProposer(t, s2, suite)
+	parent := &protocol.BlockHeader{Version: 1, Height: 1, Proposer: proposer}
+	s2.LastBlockHash = parent.Hash()
+	s2.Height = 1
+	s2.Accounts[addr] = &Account{Balance: 100 * MinStake} // fund, not registered
+
+	block := &protocol.Block{
+		Header: protocol.BlockHeader{
+			Version:   1,
+			Height:    2,
+			Timestamp: 1730000000000,
+			PrevHash:  parent.Hash(),
+			Proposer:  proposer,
+		},
+		Transactions: []*protocol.Transaction{enroll},
+	}
+	block.Header.TxRoot = block.ComputeTxRoot()
+	signBlock(t, suite, proposerSK, &block.Header)
+
+	if _, err := ApplyBlock(s2, reg2, block); err == nil {
+		t.Fatal("ApplyBlock accepted a block with a possession-less enrollment")
+	}
+	if s2.Accounts[addr].Registered() {
+		t.Fatal("account registered despite failed proof of possession")
+	}
+}
+
 // TestVerifyTransactionRejectsUnknownSender pins the very first
 // VerifyTransaction guard: a transaction whose sender has no account at all
 // is rejected with ErrUnknownAccount before any signature work. Without this
