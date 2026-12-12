@@ -2,6 +2,7 @@ package crypto
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/xuda1979/pq-chain/protocol"
@@ -114,5 +115,57 @@ func TestDeriveAddress(t *testing.T) {
 	}
 	if _, err := DeriveAddress(protocol.SchemeMLDSA65, nil); err == nil {
 		t.Fatal("empty key must fail")
+	}
+}
+
+// TestValidatePublicKeyMLDSA pins the key-registration guard for the three
+// primary on-chain ML-DSA schemes. ValidatePublicKey gates what an account
+// may bind: a key of the wrong size can never verify, so registering it
+// would permanently brick the account (unrecoverable). Each scheme must
+// accept a freshly generated key and reject short, long, and empty inputs
+// with ErrInvalidKey, and an unsupported scheme id with ErrUnsupportedScheme.
+func TestValidatePublicKeyMLDSA(t *testing.T) {
+	cases := []struct {
+		name   string
+		scheme protocol.SignatureScheme
+		size   int
+		New    func() *MLDSASuite
+	}{
+		{"ML-DSA-44", protocol.SchemeMLDSA44, 1312, NewMLDSA44},
+		{"ML-DSA-65", protocol.SchemeMLDSA65, 1952, NewMLDSA65},
+		{"ML-DSA-87", protocol.SchemeMLDSA87, 2592, NewMLDSA87},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pk, _, err := tc.New().GenerateKeyPair()
+			if err != nil {
+				t.Fatalf("keygen: %v", err)
+			}
+			if len(pk) != tc.size {
+				t.Fatalf("generated key size = %d, want %d", len(pk), tc.size)
+			}
+			// A real key always validates.
+			if err := ValidatePublicKey(tc.scheme, pk); err != nil {
+				t.Fatalf("valid key rejected: %v", err)
+			}
+			// One byte short / one byte long / empty: all rejected.
+			if err := ValidatePublicKey(tc.scheme, pk[:tc.size-1]); !errors.Is(err, ErrInvalidKey) {
+				t.Fatalf("short key: got %v, want ErrInvalidKey", err)
+			}
+			long := append(bytes.Clone(pk), 0x00)
+			if err := ValidatePublicKey(tc.scheme, long); !errors.Is(err, ErrInvalidKey) {
+				t.Fatalf("long key: got %v, want ErrInvalidKey", err)
+			}
+			if err := ValidatePublicKey(tc.scheme, nil); !errors.Is(err, ErrInvalidKey) {
+				t.Fatalf("empty key: got %v, want ErrInvalidKey", err)
+			}
+			// A correct-size buffer must yield a well-defined result without
+			// panicking (ML-DSA encodings are fixed-size byte strings).
+			_ = ValidatePublicKey(tc.scheme, make([]byte, tc.size))
+		})
+	}
+
+	if err := ValidatePublicKey(protocol.SignatureScheme(0xFE), make([]byte, 32)); !errors.Is(err, ErrUnsupportedScheme) {
+		t.Fatalf("unsupported scheme: got %v, want ErrUnsupportedScheme", err)
 	}
 }
