@@ -248,6 +248,61 @@ func TestStakeUnstakeUnbonding(t *testing.T) {
 	}
 }
 
+// TestStakeAndRegisterGuards pins the sub-minimum stake and key-registration
+// well-formedness guards in applyTx. Each is consensus-critical: a stake
+// below MinStake must not enter the validator set, and a register-key with an
+// empty or oversized payload must be rejected before it can brick an account.
+// Each rejection must also leave the parent state untouched (no partial
+// mutation of balance/nonce).
+func TestStakeAndRegisterGuards(t *testing.T) {
+	t.Run("stake_below_minimum", func(t *testing.T) {
+		s, _, suite, _, sk := newTestChain(t)
+		sender := senderAddr(t, s)
+		balBefore := s.Accounts[sender].Balance
+		tx := signedTx(t, suite, sk, sender, 0, protocol.TxStake, protocol.Address{}, MinStake-1, BaseFee)
+		if _, err := s.ApplyTransaction(tx); !errors.Is(err, ErrStakeTooLow) {
+			t.Fatalf("stake below min: got %v, want ErrStakeTooLow", err)
+		}
+		acc := s.Accounts[sender]
+		if acc.Balance != balBefore || acc.Staked != 0 || acc.Nonce != 0 {
+			t.Fatal("rejected sub-minimum stake mutated parent state")
+		}
+	})
+
+	t.Run("register_empty_payload", func(t *testing.T) {
+		s, _, suite, _, sk := newTestChain(t)
+		sender := senderAddr(t, s)
+		tx := signedTx(t, suite, sk, sender, 0, protocol.TxRegisterKey, protocol.Address{}, 0, BaseFee)
+		tx.Payload = nil
+		if _, err := s.ApplyTransaction(tx); !errors.Is(err, ErrEmptyKey) {
+			t.Fatalf("empty register payload: got %v, want ErrEmptyKey", err)
+		}
+	})
+
+	t.Run("register_oversized_payload", func(t *testing.T) {
+		s, _, suite, _, sk := newTestChain(t)
+		sender := senderAddr(t, s)
+		tx := signedTx(t, suite, sk, sender, 0, protocol.TxRegisterKey, protocol.Address{}, 0, BaseFee)
+		tx.Payload = make([]byte, protocol.MaxPayloadSize+1)
+		if _, err := s.ApplyTransaction(tx); !errors.Is(err, ErrKeyTooLarge) {
+			t.Fatalf("oversized register payload: got %v, want ErrKeyTooLarge", err)
+		}
+	})
+
+	t.Run("register_malformed_key", func(t *testing.T) {
+		// A payload within size limits but not a valid key for the scheme must
+		// be rejected by ValidatePublicKey inside applyRegisterKey, so the
+		// account never binds a key that could never verify.
+		s, _, suite, _, sk := newTestChain(t)
+		sender := senderAddr(t, s)
+		tx := signedTx(t, suite, sk, sender, 0, protocol.TxRegisterKey, protocol.Address{}, 0, BaseFee)
+		tx.Payload = []byte{1, 2, 3} // wrong size for ML-DSA-65
+		if _, err := s.ApplyTransaction(tx); err == nil {
+			t.Fatal("malformed register payload accepted (would brick account)")
+		}
+	})
+}
+
 func TestKeyRotation(t *testing.T) {
 	s, _, suite, pk, sk := newTestChain(t)
 	sender := senderAddr(t, s)
