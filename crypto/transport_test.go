@@ -273,6 +273,57 @@ func TestCloseWipesSessionKeys(t *testing.T) {
 	}
 }
 
+// TestTranscriptReturnsImmutableCopy proves Transcript() hands back a copy,
+// not a reference into the session's internal transcript. Callers sign the
+// transcript to bind the KX to an identity (kxAuth); if they could mutate the
+// returned slice, they could corrupt the very binding they authenticate, and
+// because both peers derive keys from the transcript an in-place change would
+// also desync the session. The returned bytes must equal the internal
+// transcript but mutating them must not affect subsequent calls.
+func TestTranscriptReturnsImmutableCopy(t *testing.T) {
+	clientT, serverT, _, _ := newSession(t)
+	defer clientT.Close()
+	defer serverT.Close()
+
+	a := clientT.Transcript()
+	if len(a) == 0 {
+		t.Fatal("transcript is empty")
+	}
+	// Both peers must observe the identical transcript (it is the KX binder).
+	if !bytes.Equal(a, serverT.Transcript()) {
+		t.Fatal("client and server transcripts differ")
+	}
+	// Mutating the first copy must not change what a later call returns.
+	orig := append([]byte(nil), a...)
+	a[0] ^= 0xff
+	b := clientT.Transcript()
+	if !bytes.Equal(b, orig) {
+		t.Fatal("mutating Transcript() result altered the session transcript (not a copy)")
+	}
+}
+
+// TestSetFrameTimeoutBounds pins SetFrameTimeout's input validation: a
+// non-positive write or read bound is rejected (it would otherwise disable the
+// slow-peer protection on the encrypted frame path), and a valid pair is
+// accepted.
+func TestSetFrameTimeoutBounds(t *testing.T) {
+	clientT, _, _, _ := newSession(t)
+	defer clientT.Close()
+
+	if err := clientT.SetFrameTimeout(0, time.Second); err == nil {
+		t.Fatal("zero write timeout accepted")
+	}
+	if err := clientT.SetFrameTimeout(time.Second, 0); err == nil {
+		t.Fatal("zero read timeout accepted")
+	}
+	if err := clientT.SetFrameTimeout(-time.Second, time.Second); err == nil {
+		t.Fatal("negative write timeout accepted")
+	}
+	if err := clientT.SetFrameTimeout(time.Second, time.Second); err != nil {
+		t.Fatalf("valid timeouts rejected: %v", err)
+	}
+}
+
 // TestWriteFrameConcurrentNonceSafety proves that concurrent WriteFrame
 // callers on one Transport never reuse a (key, nonce) pair. Before the
 // fix, the send sequence was read and the AEAD seal performed outside the
