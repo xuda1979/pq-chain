@@ -72,24 +72,28 @@ func newScaleUser(t *testing.T, suite crypto.Signer) *scaleUser {
 
 func TestE2EScaleManyNodesManyUsers(t *testing.T) {
 	const (
-		usersPerFamily = 3 // 3 × 3 families = 9 users
-		followers      = 8 // more followers than seeds: fan-in over a small seed set
-		blocks         = 8 // workload blocks (heights 2..blocks+1)
+		followers = 8 // more followers than seeds: fan-in over a small seed set
+		blocks    = 8 // workload blocks (heights 2..blocks+1)
 	)
 	reg := fullRegistry(t)
 
 	// --- Generate the user population concurrently (keygen is the slow part) ---
+	// Per-family population sizes: ML-DSA keygen/sign is ~1.6ms while the
+	// hash-based families are ~240ms, so the bulk "many users" crowd is
+	// ML-DSA and the expensive families stay at a representative 3 each.
+	// 24 ML-DSA + 3 SLH-DSA + 3 composite = 30 users.
 	familyCtors := []struct {
-		name string
-		f    func() crypto.Signer
+		name  string
+		count int
+		f     func() crypto.Signer
 	}{
-		{"mldsa", func() crypto.Signer { return crypto.NewMLDSA65() }},
-		{"slhdsa", func() crypto.Signer { return crypto.NewSLHDSA128s() }},
-		{"composite", func() crypto.Signer { return crypto.NewComposite() }},
+		{"mldsa", 24, func() crypto.Signer { return crypto.NewMLDSA65() }},
+		{"slhdsa", 3, func() crypto.Signer { return crypto.NewSLHDSA128s() }},
+		{"composite", 3, func() crypto.Signer { return crypto.NewComposite() }},
 	}
 	var specs []userSpec
 	for _, fc := range familyCtors {
-		for i := 0; i < usersPerFamily; i++ {
+		for i := 0; i < fc.count; i++ {
 			specs = append(specs, userSpec{suite: fc.f})
 		}
 	}
