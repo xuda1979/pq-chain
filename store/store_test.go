@@ -137,6 +137,118 @@ func TestTornTailIsTruncated(t *testing.T) {
 	}
 }
 
+// TestRecoverTruncatesBadLengthPrefix covers the two corrupt-length branches
+// of recover(): a zero length prefix and one above MaxRecordLen both mean the
+// tail is corrupt, so recover must truncate from that offset and keep the
+// valid prefix. Without this a corrupted prefix could be read as a valid
+// record (misparse) or trigger a huge allocation.
+func TestRecoverTruncatesBadLengthPrefix(t *testing.T) {
+	cases := []struct {
+		name  string
+		lenv  uint32
+		extra []byte
+	}{
+		{"zero_length", 0, nil},
+		{"over_max", MaxRecordLen + 1, []byte{0x01}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			s, err := Open(dir)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			for h := uint64(1); h <= 2; h++ {
+				if err := s.Append(testBlock(h)); err != nil {
+					t.Fatalf("append %d: %v", h, err)
+				}
+			}
+			if err := s.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			// Append a corrupt record header at the tail.
+			file, err := os.OpenFile(filepath.Join(dir, "chain.journal"), os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatalf("open journal: %v", err)
+			}
+			var lenBuf [4]byte
+			binary.LittleEndian.PutUint32(lenBuf[:], tc.lenv)
+			file.Write(lenBuf[:])
+			if tc.extra != nil {
+				file.Write(tc.extra)
+			}
+			file.Close()
+
+			s2, err := Open(dir)
+			if err != nil {
+				t.Fatalf("reopen after corrupt length: %v", err)
+			}
+			defer s2.Close()
+			if s2.Height() != 2 {
+				t.Fatalf("after corrupt length: height %d, want 2", s2.Height())
+			}
+			// The truncation must let appends resume cleanly at height 3.
+			if err := s2.Append(testBlock(3)); err != nil {
+				t.Fatalf("append after truncation: %v", err)
+			}
+		})
+	}
+}
+
+// TestRecoverRejectsNonIncreasingHeight covers the recover-time guard: if the
+// journal somehow contains a record whose height is not strictly greater than
+// the previous one (e.g. bit-rot that still decodes), recover must refuse to
+// index it rather than silently accept a non-contiguous chain.
+func TestRecoverRejectsNonIncreasingHeight(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for h := uint64(1); h <= 3; h++ {
+		if err := s.Append(testBlock(h)); err != nil {
+			t.Fatalf("append %d: %v", h, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	// Append a well-formed but duplicate-height (3) record.
+	dup := testBlock(3)
+	rec := dup.Marshal()
+	file, err := os.OpenFile(filepath.Join(dir, "chain.journal"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	var lenBuf [4]byte
+	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(rec)))
+	file.Write(lenBuf[:])
+	file.Write(rec)
+	file.Close()
+
+	if _, err := Open(dir); err == nil {
+		t.Fatal("recover accepted a non-increasing (duplicate) block height")
+	}
+}
+
+// TestGetEmptyRejects pins the ErrEmpty contract: Get on a journal with no
+// records must return ErrEmpty (distinct from ErrOutOfRange), so callers can
+// tell "no chain yet" from "height past the tip".
+func TestGetEmptyRejects(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+	if !s.Empty() {
+		t.Fatal("fresh store must be Empty()")
+	}
+	if _, err := s.Get(1); err != ErrEmpty {
+		t.Fatalf("get from empty: want ErrEmpty, got %v", err)
+	}
+}
+
 func TestAppendRejectsGap(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir)
