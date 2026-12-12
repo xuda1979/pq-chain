@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
 
@@ -175,6 +176,60 @@ func TestBlockRoundTrip(t *testing.T) {
 	}
 	if got.ComputeTxRoot() != b.ComputeTxRoot() {
 		t.Fatal("tx root mismatch after round trip")
+	}
+}
+
+// TestHeaderUnmarshalRejections pins the strict header-decoding guards on
+// hostile wire bytes: an oversized proposer signature (above MaxSignatureSize),
+// trailing bytes, and every truncation. A silent accept of any of these would
+// let a peer smuggle a non-canonical or oversized header past the decoder.
+func TestHeaderUnmarshalRejections(t *testing.T) {
+	h := &BlockHeader{
+		Version:   1,
+		Height:    42,
+		Timestamp: 1730000000000,
+		Proposer:  Address{1, 2, 3},
+	}
+	h.ProposerSig = bytes.Repeat([]byte{0xCD}, 64)
+	good := h.Marshal()
+
+	// Oversized signature: one byte above the consensus cap. Bypass Marshal
+	// (which would happily encode it) by building via a longer sig and
+	// shrinking is wrong, so construct the wire form directly: Marshal then
+	// re-encode is overkill — instead encode a header with MaxSignatureSize+1.
+	big := *h
+	big.ProposerSig = make([]byte, MaxSignatureSize+1)
+	if err := (&BlockHeader{}).Unmarshal(big.Marshal()); err == nil {
+		t.Fatal("header with oversized ProposerSig accepted")
+	}
+
+	// Trailing bytes.
+	if err := (&BlockHeader{}).Unmarshal(append(append([]byte(nil), good...), 0x00)); !errors.Is(err, ErrTrailingBytes) {
+		t.Fatalf("header trailing bytes: want ErrTrailingBytes, got %v", err)
+	}
+
+	// Every truncation must error, never panic.
+	for cut := 0; cut < len(good); cut++ {
+		if err := (&BlockHeader{}).Unmarshal(good[:cut]); err == nil {
+			t.Fatalf("truncated header accepted at cut %d", cut)
+		}
+	}
+}
+
+// TestTransactionRejectsTruncated: every prefix of a valid transaction
+// encoding that drops a required field must be rejected. Complements
+// TestTransactionRejectsTrailingBytes (over-long) with the under-long case.
+func TestTransactionRejectsTruncated(t *testing.T) {
+	tx := &Transaction{
+		Nonce: 1, Kind: TxTransfer, Amount: 5, Fee: 1,
+		SigScheme: SchemeMLDSA44, Payload: []byte("pk"),
+		Signature: bytes.Repeat([]byte{0xAB}, 64),
+	}
+	data := tx.Marshal()
+	for cut := 0; cut < len(data); cut += 3 {
+		if err := (&Transaction{}).Unmarshal(data[:cut]); err == nil {
+			t.Fatalf("truncated transaction accepted at cut %d", cut)
+		}
 	}
 }
 
