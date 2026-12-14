@@ -73,7 +73,11 @@ func newScaleUser(t *testing.T, suite crypto.Signer) *scaleUser {
 func TestE2EScaleManyNodesManyUsers(t *testing.T) {
 	const (
 		followers = 16 // many followers fan-in over a small seed set
-		blocks    = 8  // workload blocks (heights 2..blocks+1)
+		// Workload blocks (heights 2..blocks+1). Kept above the Sync page
+		// size used below (step=10) so each follower must page through the
+		// chain in multiple batches — exercising paginated sync convergence,
+		// not a single-shot fetch.
+		blocks = 12
 	)
 	reg := fullRegistry(t)
 
