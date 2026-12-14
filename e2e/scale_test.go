@@ -321,6 +321,15 @@ func TestE2EScaleManyNodesManyUsers(t *testing.T) {
 	if a := want.Accounts[u0.addr]; a.SigScheme != crypto.NewMLDSA65().Scheme() {
 		t.Fatalf("user0 key rotation did not take effect: scheme=%s", a.SigScheme)
 	}
+	// Every user signs exactly one transaction in every workload block
+	// (heights 2..blocks+1), so each account's on-chain nonce must equal the
+	// block count. This proves all 51 users' transactions actually landed and
+	// were applied — not merely that the nodes replicate whatever state exists.
+	for i, u := range users {
+		if got := want.Accounts[u.addr].Nonce; got != blocks {
+			t.Fatalf("user %d nonce = %d, want %d (one tx per block)", i, got, blocks)
+		}
+	}
 
 	// --- Serve the chain from several seed nodes on real loopback TCP ---
 	// Each seed holds a DIFFERENT hybrid identity scheme, so followers
