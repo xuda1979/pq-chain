@@ -1,7 +1,54 @@
 package e2e
 
 // Scale test: MANY nodes and MANY users transacting on one machine.
-//
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/xuda1979/pq-chain/crypto"
+	"github.com/xuda1979/pq-chain/p2p"
+	"github.com/xuda1979/pq-chain/protocol"
+	"github.com/xuda1979/pq-chain/state"
+)
+
+// syncFollowerFrom is like syncFollower but bootstraps a late-joining node
+// from an intermediate consensus snapshot instead of genesis: it starts from
+// `start` and pages only the blocks above start.Height. This exercises the
+// production pattern of a node catching up from a trusted snapshot rather
+// than replaying history from block zero.
+func syncFollowerFrom(reg *crypto.Registry, ns func() crypto.Signer, addr string, start *state.State) (*state.State, error) {
+	id, err := p2p.NewIdentity(ns())
+	if err != nil {
+		return nil, err
+	}
+	chain := &memChain{}
+	cfg := p2p.Config{Version: p2p.ProtocolVersion, Registry: reg, NewSuite: ns, Chain: chain}
+	client := p2p.NewClient(cfg, id)
+	peer, err := client.Dial(addr)
+	if err != nil {
+		return nil, fmt.Errorf("dial: %w", err)
+	}
+	defer peer.Close()
+
+	st := start.Clone()
+	_, err = p2p.Sync(peer, st.Height, 10, func(b *protocol.Block) error {
+		next, err := state.ApplyBlock(st, reg, b)
+		if err != nil {
+			return fmt.Errorf("apply block %d: %w", b.Header.Height, err)
+		}
+		st = next
+		chain.append(b)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
 // TestE2EScaleManyNodesManyUsers stands up several independent seed nodes on
 // real loopback TCP (each with a different hybrid-KX identity scheme), drives
 // a realistic multi-block workload from a population of users spanning every
@@ -16,17 +63,6 @@ package e2e
 // with a state BYTE-IDENTICAL to the producer's across every account and all
 // chain metadata, and total supply must be conserved exactly. This is the
 // "simulate many nodes and users doing transactions locally" harness.
-
-import (
-	"context"
-	"sync"
-	"testing"
-
-	"github.com/xuda1979/pq-chain/crypto"
-	"github.com/xuda1979/pq-chain/p2p"
-	"github.com/xuda1979/pq-chain/protocol"
-	"github.com/xuda1979/pq-chain/state"
-)
 
 // scale user spec: which family the account enrols with.
 type userSpec struct {
@@ -184,6 +220,11 @@ func TestE2EScaleManyNodesManyUsers(t *testing.T) {
 		}
 		commit(buildBlock(2, txs))
 	}
+	// snapshotH2 is a valid intermediate consensus state (every user staked).
+	// Late joiners bootstrap from it and page only the blocks above it, the
+	// way a production node catches up from a trusted snapshot instead of
+	// replaying history from genesis.
+	snapshotH2 := parent
 
 	// Height 3: user 0 unstakes (opens an unbonding); everyone else transfers
 	// one slot round-robin to the next user.
@@ -333,6 +374,31 @@ func TestE2EScaleManyNodesManyUsers(t *testing.T) {
 		}
 	}
 
+	// --- Late joiners: bootstrap from the height-2 snapshot, page only the tail ---
+	// These nodes come online AFTER the chain has advanced, so instead of
+	// replaying history from genesis they start from a trusted intermediate
+	// snapshot and sync just the blocks above it. They must still converge to
+	// the exact same head state as everyone else.
+	const lateJoiners = 6
+	lateStates := make([]*state.State, lateJoiners)
+	lateErrs := make([]error, lateJoiners)
+	var lwg sync.WaitGroup
+	for i := 0; i < lateJoiners; i++ {
+		lwg.Add(1)
+		go func(i int) {
+			defer lwg.Done()
+			ns := followerCtors[i%len(followerCtors)]
+			seed := seedAddrs[i%len(seedAddrs)]
+			lateStates[i], lateErrs[i] = syncFollowerFrom(reg, ns, seed, snapshotH2)
+		}(i)
+	}
+	lwg.Wait()
+	for i, err := range lateErrs {
+		if err != nil {
+			t.Fatalf("late joiner %d (seed %d): %v", i, i%len(seedAddrs), err)
+		}
+	}
+
 	// --- Acceptance: full convergence, not just liveness ---
 	for i, got := range finalStates {
 		assertStatesIdentical(t, i, got, want)
@@ -343,7 +409,13 @@ func TestE2EScaleManyNodesManyUsers(t *testing.T) {
 			t.Fatalf("follower %d unbonding diverged: %+v", i, *a)
 		}
 	}
+	for i, got := range lateStates {
+		assertStatesIdentical(t, followers+i, got, want)
+		if gs, w := got.TotalSupply(), want.TotalSupply(); gs != w {
+			t.Fatalf("late joiner %d total supply %d, want %d", i, gs, w)
+		}
+	}
 
-	t.Logf("scale sim converged: %d users across 3 families, %d blocks, %d txs, %d fees; %d seeds, %d followers all byte-identical to producer",
-		len(users), blocks, txCount, proposerFees, len(seedAddrs), followers)
+	t.Logf("scale sim converged: %d users across 3 families, %d blocks, %d txs, %d fees; %d seeds, %d followers + %d late-joiners (from snapshot h2) all byte-identical to producer",
+		len(users), blocks, txCount, proposerFees, len(seedAddrs), followers, lateJoiners)
 }
