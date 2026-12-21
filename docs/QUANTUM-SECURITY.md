@@ -743,3 +743,109 @@ which is not practical. No action.
     green (`accel`, `remotesigner`).
 - Final: full `go test ./...` both repos + `go vet` + `-race` on the
   new paths; receipts recorded.
+
+## 7. What "quantum-proof" actually means here (honest scope)
+
+**No deployed cryptosystem can be *proved* 100% secure against a
+quantum adversary.** Security is a bet on hardness assumptions, not a
+theorem about an adversary we cannot rule out. Any vendor claiming a
+"100% quantum-proof" system is overstating; the defensible claim is a
+**defense-in-depth posture that no single plausible cryptanalytic
+break defeats at once.** This section states exactly what PQ Chain buys
+you and what it does not.
+
+### 7.1 The guarantee we actually provide
+
+| Adversary capability | PQ Chain posture |
+|---|---|
+| Shor's algorithm against RSA/ECC | **Irrelevant** — no RSA/ECC on the chain. All keys are ML-DSA / SLH-DSA; all session KX is hybrid X25519 + ML-KEM-1024. Nothing classical-DLP is relied on. |
+| Grover's algorithm against SHA-256 | Quadratic speedup only: 256-bit hash retains ~128-bit security, within CNSA 2.0 guidance for commitments/Merkle. |
+| A *lattice* cryptanalytic break (breaks ML-DSA, ML-KEM) | Composite accounts (scheme 5) and SLH-DSA accounts survive; the composite sig is the **AND** of a lattice and a hash-based signature, so it fails only if *both* families fail. Transport stays safe on its X25519 leg. |
+| A *hash* cryptanalytic break (breaks SLH-DSA and SHA-256) | ML-DSA accounts survive; composite fails only with the lattice leg; the hybrid KX's ML-KEM leg survives. |
+| Harvest-now-decrypt-later on recorded traffic | Defeated by hybrid X25519 + **ML-KEM-1024** (category 5) with forward secrecy and transcript-bound authentication (§F1/F8). |
+| Signature forgery by a future CRQC | Requires breaking ML-DSA (lattice) **and** the hash family simultaneously for a composite account — no known quantum algorithm does this. |
+
+So the honest statement is: **PQ Chain is built entirely from
+post-quantum primitives and hedged across two independent hardness
+families, so it is not broken by any single known or foreseeable
+quantum attack, including a break of one whole family.** What it
+cannot promise is a mathematical proof against an *unknown* future
+cryptanalysis that breaks both lattice and hash assumptions at once —
+no system can, and the AND-composition is precisely the standard
+(NIST SP 800-227 / IETF hybrid) mitigation for that residual risk.
+
+### 7.2 Residual risks we document rather than hide
+
+- **Category-1 hash leg.** The composite's SLH-DSA half is
+  SLH-DSA-SHA2-128s (NIST level 1) to fit the signature cap; its
+  effective composite security is bounded by the lattice leg's
+  category 5 and the "both must break" rule. Bumping to a higher
+  SLH-DSA parameter set is a signature-size/fork trade-off (§F7
+  residual).
+- **Implementation bugs ≠ crypto breaks.** A correct proof about
+  ML-DSA says nothing about a bug in our serialization or state code.
+  That is why every claim here is backed by adversarial e2e tests
+  (§6) and an independent third-party audit is required before
+  mainnet (§F5/F6 roadmap, SECURITY.md).
+
+## 8. Upgrading algorithms without touching holders' assets
+
+The chain is designed so that **replacing a signature algorithm never
+moves or risks an existing holder's funds.** The mechanism is key
+rotation under a fixed address, proven end-to-end by
+`e2e/upgrade_test.go` (`TestE2EAlgorithmUpgradePreservesAssets`).
+
+### 8.1 Why assets are safe across an algorithm change
+
+- **Address ≠ key.** An account address is `SHA-256(scheme ‖ pk)`. It
+  is derived once at enrollment and is the permanent identity. A
+  rotation (`TxRegisterKey`) rebinds the account to a **new key and a
+  new scheme** while the address — and therefore its balance, stake,
+  unbonding and nonce — is untouched. The state machine never debits an
+  existing holder to perform a migration.
+- **Rotation is incumbent-authorized.** The rotation signature must
+  verify under the **old** registered key, and `SignBytes` commits to
+  the new key+scheme, so a rotation cannot be forged or replayed by a
+  third party or reused as a different transaction.
+- **Any family to any family.** The upgrade path in the test is
+  ML-DSA-65 → ML-DSA-87 → SLH-DSA-128s → composite → ML-DSA-44, all at
+  one address, with the holder transacting under each new key and
+  retired keys rejected. Balance and total supply are conserved exactly
+  at the end.
+
+### 8.2 Migration procedure for a broken/superseded scheme
+
+1. **Ship the new verifier first.** Add the new scheme ID (e.g. scheme
+   6) to the open-source registry and decoder and roll it out to all
+   nodes — a coordinated hard-fork-class activation, exactly like F2/F7.
+   Verification must be live network-wide *before* any migrated
+   transaction is accepted, or honest nodes will reject it.
+2. **Holders rotate at their own pace.** Each holder submits a
+   `TxRegisterKey` from their old key, signing under the old scheme
+   (still valid during the transition), binding the new key. Funds
+   never leave the address.
+3. **Set a deprecation height.** After a published cutoff, the chain
+   stops accepting *new signatures* under the retired scheme. Accounts
+   that rotated are unaffected; accounts that did not are the operator's
+   documented risk surface, not a holder-asset loss.
+4. **Treasury/validator long-lived keys rotate first**, since they are
+   the highest-value targets.
+
+### 8.3 Timeliness caveat (the one thing rotation cannot fix)
+
+Rotation protects funds **only if it happens before the old scheme is
+actually broken.** If a scheme is broken *today*, a holder who has not
+yet rotated is exposed the moment the break lands — rotation is a
+forward-looking migration, not a retroactive shield. This is inherent to
+all signature schemes and is why:
+
+- the default strongest accounts use the **composite** scheme, which
+  survives a break of either single family (so the "rotate in time"
+  window is much wider); and
+- the roadmap keeps an **audited, monitored** posture so a cryptanalytic
+  advance is detected and migrated *before* it is exploitable.
+
+Rotation guarantees **no asset movement** during an upgrade; it cannot
+guarantee **no asset loss** for a holder who never upgrades after their
+scheme is fully broken. Both properties are stated plainly here so no
+holder is misled.
