@@ -393,61 +393,45 @@ func TestWriteFrameConcurrentNonceSafety(t *testing.T) {
 }
 
 func TestFrameReplayAndTamperRejected(t *testing.T) {
-	clientT, serverT, rec, firstFrame := newSession(t)
-	defer clientT.Close()
-	defer serverT.Close()
-
-	if err := clientT.WriteFrame([]byte("precious")); err != nil {
-		t.Fatalf("client write: %v", err)
-	}
-	if got, err := serverT.ReadFrame(); err != nil || string(got) != "precious" {
-		t.Fatalf("first frame: %q %v", got, err)
-	}
-	if len(rec.frames(firstFrame)) != 1 {
-		t.Fatalf("expected exactly one recorded frame")
-	}
-	good := rec.frames(firstFrame)[0]
-
-	// Injected bytes go through the client's write end, which feeds the
-	// server's read stream (the transport authorities on both sides are
-	// keyed to the same session).
-	inject := func(b []byte) {
-		t.Helper()
-		if err := writeBlob(clientT.dio, b, time.Second); err != nil {
-			t.Fatalf("inject: %v", err)
-		}
-	}
-
-	// Replay the exact bytes of frame 1 as frame 2: the nonce (sequence
-	// counter) is already spent, so authentication must fail.
-	inject(good)
-	if _, err := serverT.ReadFrame(); !errors.Is(err, ErrFraming) {
-		t.Fatalf("replay accepted: %v", err)
-	}
-
-	// Tamper a ciphertext byte.
-	flipped := append([]byte(nil), good...)
-	flipped[len(flipped)/2] ^= 0x01
-	inject(flipped)
-	if _, err := serverT.ReadFrame(); !errors.Is(err, ErrFraming) {
-		t.Fatalf("tampered frame accepted: %v", err)
-	}
-
-	// Tamper the length header: ctLen no longer matches len(blob)-8.
-	badLen := append([]byte(nil), good...)
-	binary.BigEndian.PutUint64(badLen[:8], binary.BigEndian.Uint64(badLen[:8])+1000)
-	inject(badLen)
-	if _, err := serverT.ReadFrame(); !errors.Is(err, ErrFraming) {
-		t.Fatalf("tampered length accepted: %v", err)
-	}
-
-	// A well-formed frame still decrypts afterwards: the session is not
-	// poisoned by the rejected frames (sequence state untouched).
-	if err := clientT.WriteFrame([]byte("after")); err != nil {
-		t.Fatalf("client write after negatives: %v", err)
-	}
-	if got, err := serverT.ReadFrame(); err != nil || string(got) != "after" {
-		t.Fatalf("post-negative frame: %q %v", got, err)
+	for _, tc := range []string{"replay", "ciphertext", "inner-length", "truncated"} {
+		t.Run(tc, func(t *testing.T) {
+			client, server, rec, first := newSession(t)
+			defer client.Close()
+			defer server.Close()
+			if err := client.WriteFrame([]byte("payload")); err != nil {
+				t.Fatal(err)
+			}
+			// frames includes the outer length. Preserve that envelope so
+			// the replay and ciphertext cases actually reach AEAD.Open.
+			frame := rec.frames(first)[0]
+			if tc == "replay" {
+				if pt, err := server.ReadFrame(); err != nil || string(pt) != "payload" {
+					t.Fatalf("original frame: %q, %v", pt, err)
+				}
+			} else {
+				if _, err := io.ReadFull(rec.to, make([]byte, len(frame))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := ErrFraming
+			switch tc {
+			case "ciphertext":
+				frame[len(frame)-1] ^= 1
+			case "inner-length":
+				frame[15] ^= 1
+			case "truncated":
+				frame = frame[:len(frame)-1]
+				want = io.ErrUnexpectedEOF
+			}
+			if _, err := rec.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			rec.to.Close()
+			if pt, err := server.ReadFrame(); !errors.Is(err, want) || pt != nil {
+				t.Fatalf("received %q, %v, want no plaintext and %v", pt, err, want)
+			}
+			assertTransportRetired(t, server)
+		})
 	}
 }
 

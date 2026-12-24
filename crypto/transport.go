@@ -1,4 +1,4 @@
-// Package crypto: quantum-safe hybrid session transport.
+// Package crypto provides a hybrid session transport.
 //
 // F1 in docs/QUANTUM-SECURITY.md: the p2p layer (and the enterprise
 // remote-signing channel) must not move bytes in plaintext. This file
@@ -7,22 +7,12 @@
 // whose derived session keys are used with an AEAD for per-frame
 // encryption.
 //
-// Design goals:
-//   - A fault-tolerant quantum computer cannot recover the session key
-//     (the ML-KEM leg), and an adversary who recorded today's ciphertext
-//     cannot decrypt it retroactively once the session ends (fresh
-//     ephemeral keys per session give forward secrecy).
-//   - A break in EITHER hardness family leaves the other intact (hybrid
-//     principle; the construction industry standardized for post-quantum
-//     TLS as X25519MLKEM768, here strengthened to ML-KEM-1024 so the
-//     transport confidentiality floor matches the ML-DSA-87 (category 5)
-//     signature strength — see F8).
-//   - Pure standard library: crypto/mlkem, crypto/hkdf, crypto/ecdh,
-//     crypto/aes + crypto/cipher (AES-256-GCM). No third-party
-//     dependencies in the consensus-adjacent path.
+// The exchange uses an application-specific wire protocol.
+// Authenticate the resulting transcript against the expected identity
+// before sending application data. A successful key exchange alone says
+// nothing about who is at the other end.
 //
-// Handshake (client sends first; both sides write before reading, so the
-// p2p "simultaneous send" pattern also holds here):
+// Handshake (client sends first):
 //
 //	initiator (client)                 responder (server)
 //	------------------                 -----------------
@@ -45,11 +35,9 @@
 //	initiator: send = okm[0:32], recv = okm[32:64]
 //	responder: send = okm[32:64], recv = okm[0:32]  (mirrored)
 //
-// Authentication of the two peer identities comes from the ML-DSA
-// identity handshake that precedes this exchange on the same connection;
-// the KX itself contributes confidentiality and forward secrecy. A
-// per-direction 64-bit frame counter is mixed into every AEAD nonce, so
-// tampering, replay and reordering within a session are all rejected.
+// P2P verifies each node's signature over the transcript and identities
+// after this exchange. For each direction the nonce encodes a 64-bit
+// frame counter. Each frame must authenticate at the expected position.
 package crypto
 
 import (
@@ -103,10 +91,11 @@ const (
 	sessionKeyLen = 32
 	// aeadTagLen is the AES-GCM authentication tag size.
 	aeadTagLen = 16
-	// seqLimit bounds the per-direction frame counter; far above any
-	// realistic session, but far below the 2^96 point at which nonces
-	// could begin to collide.
-	seqLimit = 1 << 56
+	// Local per-key usage policy. Bound both tiny and large records.
+	// The v2 wire format has no rekey message. Reconnect and authenticate
+	// a fresh session when either direction reaches a limit.
+	seqLimit  = 1 << 24
+	byteLimit = 64 << 30 // plaintext bytes per direction
 )
 
 // MaxFrameLen bounds a single protected frame body (the application
@@ -137,6 +126,8 @@ var (
 	// (tampering, wrong key, replay, desync). Deliberately generic:
 	// callers must not learn why authentication failed.
 	ErrFraming = errors.New("crypto: transport frame rejected")
+	// ErrTransportClosed means this session cannot be used again.
+	ErrTransportClosed = errors.New("crypto: transport closed")
 )
 
 // DeadlineIO is the socket surface the transport reads and writes
@@ -249,11 +240,15 @@ func writeBlob(dio DeadlineIO, b []byte, timeout time.Duration) error {
 	}
 	var hdr [8]byte
 	binary.BigEndian.PutUint64(hdr[:], uint64(len(b)))
-	if _, err := dio.Write(hdr[:]); err != nil {
+	if n, err := dio.Write(hdr[:]); err != nil {
 		return err
+	} else if n != len(hdr) {
+		return io.ErrShortWrite
 	}
-	if _, err := dio.Write(b); err != nil {
+	if n, err := dio.Write(b); err != nil {
 		return err
+	} else if n != len(b) {
+		return io.ErrShortWrite
 	}
 	return dio.Flush()
 }
@@ -379,6 +374,8 @@ func ClientHandshake(dio DeadlineIO) (*Transport, error) {
 
 	tx := buildTranscript(m1, &m2)
 	k0, k1, err := deriveSessionKeys(kemSS, xss, tx)
+	defer clear(k0[:])
+	defer clear(k1[:])
 	clear(kemSS)
 	clear(xss)
 	if err != nil {
@@ -434,6 +431,8 @@ func ServerHandshake(dio DeadlineIO) (*Transport, error) {
 
 	tx := buildTranscript(&m1, m2)
 	k0, k1, err := deriveSessionKeys(kemSS, xss, tx)
+	defer clear(k0[:])
+	defer clear(k1[:])
 	clear(kemSS)
 	clear(xss)
 	if err != nil {
@@ -451,14 +450,22 @@ func ServerHandshake(dio DeadlineIO) (*Transport, error) {
 
 // Transport is one half of an established encrypted session. Frames are
 // AEAD-protected with a per-direction sequence counter mixed into the
-// nonce, so tampering, replay and reordering are all rejected.
+// nonce. Do not copy a Transport. Concurrent reads and writes are safe
+// when the underlying DeadlineIO supports full duplex. After an I/O,
+// framing, authentication or usage-limit error, close the connection and
+// perform a fresh authenticated handshake before further application I/O.
 type Transport struct {
-	dio     DeadlineIO
-	mu      sync.Mutex // serializes the write path (header + body are separate writes)
-	sendKey [sessionKeyLen]byte
-	recvKey [sessionKeyLen]byte
-	sendSeq uint64
-	recvSeq uint64
+	dio DeadlineIO
+	// Serialize frames within each direction, including network I/O.
+	// mu protects keys and lifecycle, and is never held over network I/O.
+	writeMu, readMu      sync.Mutex
+	mu                   sync.Mutex
+	started, closed      bool
+	sendKey              [sessionKeyLen]byte
+	recvKey              [sessionKeyLen]byte
+	sendSeq              uint64
+	recvSeq              uint64
+	sendBytes, recvBytes uint64
 	// writeTimeout and readTimeout bound one protected frame on the wire.
 	// They default to the package constants; SetFrameTimeout overrides
 	// them so services with smaller latency budgets (e.g. the remote
@@ -478,12 +485,18 @@ type Transport struct {
 }
 
 // SetMaxRecv lowers the largest received frame payload to n (0 < n <=
-// MaxFrameLen). It only ever decreases protection; the setting is fixed
-// for the life of the session and must be made before any frames are
-// read.
+// MaxFrameLen). It cannot be raised or changed after frame I/O starts.
 func (t *Transport) SetMaxRecv(n int) error {
 	if n <= 0 || uint64(n) > MaxFrameLen {
 		return fmt.Errorf("crypto: max recv %d out of range (1..%d)", n, MaxFrameLen)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return ErrTransportClosed
+	}
+	if t.started || uint64(n) > t.maxRecv {
+		return errors.New("crypto: receive limit can only be lowered before frame I/O")
 	}
 	t.maxRecv = uint64(n)
 	return nil
@@ -496,6 +509,14 @@ func (t *Transport) SetMaxRecv(n int) error {
 func (t *Transport) SetFrameTimeout(write, read time.Duration) error {
 	if write <= 0 || read <= 0 {
 		return fmt.Errorf("crypto: frame timeouts must be positive (write %s, read %s)", write, read)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return ErrTransportClosed
+	}
+	if t.started {
+		return errors.New("crypto: timeouts must be set before frame I/O")
 	}
 	t.writeTimeout = write
 	t.readTimeout = read
@@ -512,94 +533,126 @@ func (t *Transport) Transcript() []byte {
 	return out
 }
 
-// WriteFrame encrypts payload and sends it as one frame. It is
-// concurrency-safe: the send-sequence read, AEAD nonce construction,
-// sealing, and increment all happen under t.mu, so two concurrent callers
-// can never seal under the same (key, nonce) — reuse of which would be a
-// catastrophic AES-GCM failure. The mutex also keeps the length header
-// and ciphertext atomic on the wire.
+// WriteFrame encrypts payload and sends it as one frame. A local size
+// check can fail before sealing. Once sealed, even a deadline, partial
+// write or flush error is terminal because delivery is uncertain.
 func (t *Transport) WriteFrame(payload []byte) error {
 	if len(payload) > MaxFrameLen {
 		return fmt.Errorf("crypto: frame %d exceeds %d", len(payload), MaxFrameLen)
 	}
-	aead, err := t.aead(t.sendKey[:])
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+
+	frame, err := t.sealFrame(payload)
 	if err != nil {
 		return err
 	}
-
-	// The nonce is derived from sendSeq, so the seq must be read, consumed
-	// by Seal, and advanced as one critical section. Sealing inside the
-	// lock is a small cost relative to the write and is required for
-	// correctness.
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if t.sendSeq >= seqLimit {
-		return ErrFraming
-	}
-	var nonce [aeadNonceLen]byte
-	binary.BigEndian.PutUint64(nonce[4:], t.sendSeq)
-
-	// Frame layout: 8-byte ciphertext length (big-endian) || ciphertext.
-	// The length header is authenticated as AAD, so a length-bit flip
-	// cannot desynchronize the reader without breaking authentication.
-	hdr := make([]byte, 8)
-	binary.BigEndian.PutUint64(hdr, uint64(len(payload)+aead.Overhead()))
-	ct := aead.Seal(nil, nonce[:], payload, hdr)
-	if len(hdr)+len(ct) > maxWireFrame {
-		return ErrFraming
-	}
-
-	if err := writeBlob(t.dio, append(hdr, ct...), t.writeTimeout); err != nil {
+	// sealFrame froze configuration before releasing mu.
+	if err := writeBlob(t.dio, frame, t.writeTimeout); err != nil {
+		t.Close()
 		return err
 	}
-	t.sendSeq++
 	return nil
 }
 
-// ReadFrame reads and authenticates one frame, verifying the implicit
-// nonce sequence (replay/order) and the header AAD. It returns the
-// plaintext.
-func (t *Transport) ReadFrame() ([]byte, error) {
-	// Bound the on-wire blob to this session's exact ceiling (the lowered
-	// maxRecv plus the inner 8-byte ciphertext-length header and the AEAD
-	// tag) BEFORE reading/allocating the body, so a peer cannot force a
-	// large allocation by announcing an oversized frame the caller's
-	// maxRecv would reject anyway.
-	raw, err := readBlob(t.dio, t.readTimeout, 8+t.maxRecv+aeadTagLen)
+func (t *Transport) sealFrame(payload []byte) ([]byte, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.dio == nil {
+		return nil, ErrTransportClosed
+	}
+	t.started = true
+	if t.sendSeq >= seqLimit || t.sendBytes >= byteLimit || uint64(len(payload)) > byteLimit-t.sendBytes {
+		t.closeLocked()
+		return nil, ErrFraming
+	}
+	aead, err := t.aead(t.sendKey[:])
 	if err != nil {
+		t.closeLocked()
+		return nil, err
+	}
+	// Spend the nonce irrevocably before handing any bytes to the writer.
+	var nonce [aeadNonceLen]byte
+	binary.BigEndian.PutUint64(nonce[4:], t.sendSeq)
+	t.sendSeq++
+	t.sendBytes += uint64(len(payload))
+
+	// Authenticate the inner ciphertext length as additional data.
+	var hdr [8]byte
+	binary.BigEndian.PutUint64(hdr[:], uint64(len(payload)+aead.Overhead()))
+	frame := make([]byte, len(hdr), len(hdr)+len(payload)+aead.Overhead())
+	copy(frame, hdr[:])
+	return aead.Seal(frame, nonce[:], payload, hdr[:]), nil
+}
+
+// ReadFrame returns only authenticated, in-order plaintext. A failed
+// read is terminal, even if only part of the length prefix was received.
+func (t *Transport) ReadFrame() ([]byte, error) {
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
+
+	t.mu.Lock()
+	if t.closed || t.dio == nil {
+		t.mu.Unlock()
+		return nil, ErrTransportClosed
+	}
+	t.started = true
+	if t.recvSeq >= seqLimit || t.recvBytes >= byteLimit {
+		t.closeLocked()
+		t.mu.Unlock()
+		return nil, ErrFraming
+	}
+	// Check the announced size against both budgets before allocation.
+	limit := min(t.maxRecv, byteLimit-t.recvBytes)
+	t.mu.Unlock()
+
+	raw, err := readBlob(t.dio, t.readTimeout, 8+limit+aeadTagLen)
+	if err != nil {
+		t.Close()
 		if errors.Is(err, errBlobTooLarge) {
 			return nil, ErrFraming
 		}
 		return nil, err
 	}
-	if len(raw) < 8 {
-		return nil, ErrFraming
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// Close may have wiped both keys while the read was blocked.
+	if t.closed {
+		return nil, ErrTransportClosed
 	}
-	ctLen := binary.BigEndian.Uint64(raw[:8])
-	if uint64(len(raw)-8) != ctLen {
+	if len(raw) < 8+aeadTagLen || binary.BigEndian.Uint64(raw[:8]) != uint64(len(raw)-8) {
+		t.closeLocked()
 		return nil, ErrFraming
 	}
 	aead, err := t.aead(t.recvKey[:])
 	if err != nil {
+		t.closeLocked()
 		return nil, err
-	}
-	if t.recvSeq >= seqLimit {
-		return nil, ErrFraming
 	}
 	var nonce [aeadNonceLen]byte
 	binary.BigEndian.PutUint64(nonce[4:], t.recvSeq)
 	pt, err := aead.Open(nil, nonce[:], raw[8:], raw[:8])
 	if err != nil {
+		t.closeLocked()
 		return nil, ErrFraming
 	}
 	t.recvSeq++
+	t.recvBytes += uint64(len(pt))
 	return pt, nil
 }
 
-// Close wipes the local session key material. The underlying connection
-// is left to the caller.
+// Close permanently retires both session keys and clears their arrays.
+// It does not wait for the network. An already sealed write may complete.
+// The caller must close the underlying connection to unblock pending I/O.
 func (t *Transport) Close() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closeLocked()
+}
+
+func (t *Transport) closeLocked() {
+	t.closed = true
 	clear(t.sendKey[:])
 	clear(t.recvKey[:])
 }

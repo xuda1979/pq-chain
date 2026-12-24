@@ -173,7 +173,7 @@ func TestMessageUnmarshalRejectsMalformed(t *testing.T) {
 	if err := (&Message{}).Unmarshal(mkGetHeaders(0)); err == nil {
 		t.Fatal("GetHeaders count 0 accepted")
 	}
-	if err := (&Message{}).Unmarshal(mkGetHeaders(MaxHeadersPerResponse+1)); err == nil {
+	if err := (&Message{}).Unmarshal(mkGetHeaders(MaxHeadersPerResponse + 1)); err == nil {
 		t.Fatal("GetHeaders count above limit accepted")
 	}
 	// Headers message announcing more than the per-response limit.
@@ -186,10 +186,10 @@ func TestMessageUnmarshalRejectsMalformed(t *testing.T) {
 	}
 	// Truncated messages (missing required fields) must error, not panic.
 	for _, trunc := range [][]byte{
-		{byte(MsgHello)},           // missing Version+Height
-		{byte(MsgGetBlock)},        // missing BlockHeight
-		{byte(MsgBlock)},           // missing block body
-		{byte(MsgKxAuth)},          // missing signature bytes
+		{byte(MsgHello)},    // missing Version+Height
+		{byte(MsgGetBlock)}, // missing BlockHeight
+		{byte(MsgBlock)},    // missing block body
+		{byte(MsgKxAuth)},   // missing signature bytes
 	} {
 		if err := (&Message{}).Unmarshal(trunc); err == nil {
 			t.Fatalf("truncated message %x accepted", trunc)
@@ -964,4 +964,34 @@ func TestWriteRawSetsHandshakeWriteDeadline(t *testing.T) {
 	if !bw.deadlineSet {
 		t.Fatal("writeRaw did not set a write deadline; a stalled peer could block the handshake indefinitely")
 	}
+}
+
+func TestConcurrentRequestsSharePeer(t *testing.T) {
+	const n = 32
+	reg, suite := testRegistry(t)
+	srv, cancel := setUpServer(t, reg, suite, newMemChain(n))
+	defer cancel()
+	id, err := NewIdentity(suite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(Config{Version: ProtocolVersion, Registry: reg, NewSuite: suite, Chain: newMemChain(0)}, id)
+	peer, err := client.Dial(srv.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			want := uint64(i + 1)
+			block, err := GetBlock(peer, want)
+			if err != nil {
+				t.Errorf("block %d: %v", want, err)
+			} else if block.Header.Height != want {
+				t.Errorf("requested height %d, received %d", want, block.Header.Height)
+			}
+		})
+	}
+	wg.Wait()
 }

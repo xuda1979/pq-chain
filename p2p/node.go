@@ -294,11 +294,12 @@ func (s *Server) Serve(ctx context.Context) {
 
 // handle performs the full server-side session for one inbound conn.
 func (s *Server) handle(ctx context.Context, nc net.Conn) {
-	defer nc.Close()
 	peer, err := s.acceptHandshake(nc)
 	if err != nil {
+		nc.Close()
 		return
 	}
+	defer peer.Close()
 	for {
 		select {
 		case <-ctx.Done():
@@ -375,9 +376,11 @@ func (s *Server) acceptHandshake(nc net.Conn) (*Peer, error) {
 	// any application frame is accepted. Both sides send before reading,
 	// so order here does not deadlock.
 	if err := c.sendKxAuth(s.id, s.cfg.NewSuite, oh.Address, ph.Address); err != nil {
+		c.sx.Close()
 		return nil, err
 	}
 	if err := c.verifyKxAuth(s.cfg.Registry, ph.Scheme, ph.PublicKey, ph.Address, oh.Address); err != nil {
+		c.sx.Close()
 		return nil, err
 	}
 	return &Peer{id: ph.Address, conn: c, height: ph.Height}, nil
@@ -455,21 +458,19 @@ func (c *Client) Dial(addr string) (*Peer, error) {
 	// Bind the KX to both verified identities; peer's signature is required
 	// before any application frame is accepted.
 	if err := cc.sendKxAuth(c.id, c.cfg.NewSuite, oh.Address, sh.Address); err != nil {
-		nc.Close()
+		cc.close()
 		return nil, err
 	}
 	if err := cc.verifyKxAuth(c.cfg.Registry, sh.Scheme, sh.PublicKey, sh.Address, oh.Address); err != nil {
-		nc.Close()
+		cc.close()
 		return nil, err
 	}
 	return &Peer{id: sh.Address, conn: cc, height: sh.Height}, nil
 }
 
 // exchangeKx runs the hybrid X25519+ML-KEM-1024 session key exchange over
-// the connection, encrypting all subsequent frames. Each side writes its
-// contribution before reading the peer's, preserving the simultaneous-send
-// pattern that avoids handshake deadlock. isServer selects the
-// server/encapsulating side of the exchange.
+// the connection, encrypting all subsequent frames. The client sends
+// first. isServer selects the server/encapsulating side of the exchange.
 func (c *conn) exchangeKx(isServer bool) error {
 	dio := &connIO{c: c}
 	var sx *crypto.Transport
@@ -487,10 +488,8 @@ func (c *conn) exchangeKx(isServer bool) error {
 }
 
 // sendKxAuth signs this side's handshake transcript with the node identity
-// and sends it as the first encrypted frame. Signing the canonical KX
-// transcript (myHandshakeBytes || peerHandshakeBytes) pins the ephemeral
-// exchange to the ML-DSA identity from the opening handshake, so an
-// adversary relaying the identity handshake cannot splice the KX.
+// and sends it as the first encrypted frame. The signature covers the
+// chain, protocol version, both addresses and the hybrid KX transcript.
 func (c *conn) sendKxAuth(id *Identity, newsuite func() crypto.Signer, myAddr, peerAddr protocol.Address) error {
 	var msg []byte
 	msg = append(msg, kxAuthPrefix...)
@@ -534,6 +533,10 @@ func (c *conn) verifyKxAuth(reg *crypto.Registry, scheme protocol.SignatureSchem
 
 // request sends a request frame and reads the single expected response.
 func clientRequest(p *Peer, req *Message, want MessageType) (*Message, error) {
+	// v2 has no request IDs. Keep each request paired with its reply,
+	// even if several callers share this authenticated connection.
+	p.conn.mu.Lock()
+	defer p.conn.mu.Unlock()
 	if err := p.conn.writeFrame(req); err != nil {
 		return nil, err
 	}

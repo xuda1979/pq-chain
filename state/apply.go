@@ -80,6 +80,13 @@ func VerifyTransaction(s *State, reg *crypto.Registry, tx *protocol.Transaction)
 	if !ok {
 		return ErrUnknownAccount
 	}
+	// A rotation signs with the incumbent key. Check its destination too,
+	// before a sealed network can commit a key it cannot subsequently use.
+	if tx.Kind == protocol.TxRegisterKey {
+		if err := reg.CheckRegistrationScheme(tx.SigScheme); err != nil {
+			return fmt.Errorf("state: registration scheme: %w", err)
+		}
+	}
 	if !from.Registered() {
 		// Enrollment path: only key registration is allowed, and the
 		// payload key must derive to the sender address (self-certifying).

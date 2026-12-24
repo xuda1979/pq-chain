@@ -10,21 +10,30 @@ import (
 	"path/filepath"
 )
 
-// Serve runs the plugin side of the protocol: create the socket, print the
-// handshake, then serve JSON-RPC until the node disconnects. handler
-// implements the actual crypto; this function only does transport. Vendors
-// writing closed-source plugins implement Handler and link this open-source
-// transport, so the wire protocol is always compatible.
-//
-// The plugin watches its stdin: the node holds the write end open for the
-// plugin's lifetime, so stdin EOF means the node has died or shut down
-// without a polite Close. In that case the plugin exits instead of leaking
-// as an orphan process on the host (a fleet of nodes must never leave a
-// trail of zombie plugins behind crashed nodes).
+// Serve selects the offered stdio protocol or, for older nodes that
+// make no offer, the original private Unix socket protocol. Both use
+// the same ABI. The node owns stdin, and EOF signals shutdown.
 func Serve(handler Handler) error {
 	sockDir := os.Getenv("PLUGIN_UNIX_SOCKET_DIR")
 	if sockDir == "" {
 		return fmt.Errorf("plugin: PLUGIN_UNIX_SOCKET_DIR not set; must be launched by a node")
+	}
+	switch os.Getenv(transportEnv) {
+	case stdioMarker:
+		for _, f := range []*os.File{os.Stdin, os.Stdout} {
+			info, err := f.Stat()
+			if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+				return fmt.Errorf("plugin: stdio RPC requires inherited pipes")
+			}
+		}
+		if _, err := fmt.Fprintf(os.Stdout, "%s|%s|%d\n", HandshakePrefix, stdioMarker, PluginABIVersion); err != nil {
+			return fmt.Errorf("plugin: handshake: %w", err)
+		}
+		return serveRPC(handler, os.Stdin, os.Stdout)
+	case "":
+		// Older node. No stdio RPC capability advertised.
+	default:
+		return fmt.Errorf("plugin: unsupported RPC transport")
 	}
 	sockPath := filepath.Join(sockDir, "plugin.sock")
 	ln, err := net.Listen("unix", sockPath)
@@ -32,6 +41,7 @@ func Serve(handler Handler) error {
 		return fmt.Errorf("plugin: listen: %w", err)
 	}
 	defer os.Remove(sockPath)
+	defer ln.Close()
 
 	// Node-death watch: exit when stdin closes. This goroutine is the
 	// only way out when the node never dials (crash between spawn and
@@ -62,8 +72,12 @@ func Serve(handler Handler) error {
 	}
 	defer conn.Close()
 
-	dec := json.NewDecoder(bufio.NewReader(conn))
-	enc := json.NewEncoder(conn)
+	return serveRPC(handler, conn, conn)
+}
+
+func serveRPC(handler Handler, reader io.Reader, writer io.Writer) error {
+	dec := json.NewDecoder(bufio.NewReader(reader))
+	enc := json.NewEncoder(writer)
 	for {
 		var req Request
 		if err := dec.Decode(&req); err != nil {
@@ -74,6 +88,7 @@ func Serve(handler Handler) error {
 		}
 		resp := Response{ID: req.ID}
 		result, err := serveOne(handler, req)
+		clear(req.Params)
 		if err != nil {
 			resp.Error = err.Error()
 		} else {
@@ -84,9 +99,7 @@ func Serve(handler Handler) error {
 				resp.Result = raw
 			}
 		}
-		if err := enc.Encode(resp); err != nil {
-			return fmt.Errorf("plugin: write: %w", err)
-		}
+		writeErr := enc.Encode(resp)
 		// F4 hygiene (see crypto.Wipe): resp.Result may image key material
 		// (a keygen response carries the new private key as base64 JSON).
 		// The frame has been encoded; zeroize the image before the loop
@@ -98,6 +111,9 @@ func Serve(handler Handler) error {
 		// client's decoded copy is unaffected).
 		if kpr, ok := result.(KeyPairResult); ok {
 			clear(kpr.PrivateKey)
+		}
+		if writeErr != nil {
+			return fmt.Errorf("plugin: write: %w", writeErr)
 		}
 	}
 }

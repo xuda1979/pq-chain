@@ -1,20 +1,20 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/xuda1979/pq-chain/plugin"
 	"github.com/xuda1979/pq-chain/protocol"
 )
 
 // PluginSignatureFile is the detached signature over the plugin binary
-// (SHA-256 over the binary, signed with the vendor Ed25519 release key).
+// (full bytes for post-quantum signatures, SHA-256 for legacy Ed25519).
 const PluginSignatureFile = "binary.sig"
 
 // ErrPluginIntegrity is returned when a plugin binary fails hash or
@@ -22,14 +22,11 @@ const PluginSignatureFile = "binary.sig"
 // supply-chain risk, so this is deliberately strict.
 var ErrPluginIntegrity = errors.New("crypto: plugin integrity check failed")
 
-// VendorReleaseKey is the Ed25519 public key that signs official plugin
-// binaries. In production this is distributed with the node software and
-// rotated via on-chain governance. Replace before mainnet.
+// VendorReleaseKey is an optional legacy Ed25519 pin. Leave nil on new nodes.
+// Configure global pins at startup only, before concurrent loads.
 var VendorReleaseKey ed25519.PublicKey
 
-// ReleaseKey is a PQC (FIPS 204/205) vendor release-signing key. Only
-// plugin packages whose detached binary.sig verifies under the classic
-// Ed25519 fleet key OR under a configured PQC release key can load.
+// ReleaseKey is an independently authenticated vendor release key.
 type ReleaseKey struct {
 	// Scheme selects the ML-DSA / SLH-DSA algorithm for this release key.
 	Scheme protocol.SignatureScheme
@@ -37,51 +34,67 @@ type ReleaseKey struct {
 	PublicKey PublicKey
 }
 
-// VendorPQReleaseKeys are the PQC release-signing keys trusted by this
-// node. New releases are signed with a pure FIPS 204/205 signature over
-// the full plugin binary; the Ed25519 fleet key (VendorReleaseKey)
-// remains accepted so already-shipped packages keep loading. Populate
-// from the release public keys published with each plugin package's
-// manifest.json (release_pubkey). Replace before mainnet.
+// VendorPQReleaseKeys contains independently provisioned keys. Never set
+// these from an untrusted manifest. Prefer explicit pins on new deployments.
 var VendorPQReleaseKeys []ReleaseKey
 
-// LoadAcceleratedSigner loads a vendor-signed accelerated signer plugin
-// and returns its Signer handle plus a closer. It verifies:
-//  1. the binary hash matches manifest.SHA256,
-//  2. the detached release signature: classic Ed25519 over the SHA-256
-//     digest, or a configured PQC release key (ML-DSA/SLH-DSA) over the
-//     FULL binary bytes,
-//  3. the plugin handshake reports the expected ABI version and scheme.
-//
-// To close the TOCTOU gap between verification and execution, the exact
-// verified bytes are copied to a private temporary file and executed from
-// there — a concurrent swap of the original path cannot change what runs.
-// It never loads unsigned plugins. Verify paths always stay in open-source
-// code; plugins only accelerate signing.
+type releaseTrust struct {
+	pq     []ReleaseKey
+	legacy ed25519.PublicKey
+}
+
+// VerifyPluginPackage verifies the executable against explicit PQ pins without
+// running it. The manifest metadata (including version) is not authenticated.
+// To execute, use LoadPQAcceleratedSigner, which verifies its own snapshot.
+func VerifyPluginPackage(dir string, keys []ReleaseKey) error {
+	_, err := (releaseTrust{pq: keys}).readVerified(dir)
+	return err
+}
+
+// LoadPQAcceleratedSigner accepts only PQ releases under the supplied pins,
+// even when another caller has configured a global legacy key. wantScheme is
+// the plugin's signing capability, independent of the release key scheme.
+func LoadPQAcceleratedSigner(dir string, wantScheme protocol.SignatureScheme, keys []ReleaseKey) (Signer, func(), error) {
+	return (releaseTrust{pq: keys}).load(dir, wantScheme)
+}
+
+// LoadAcceleratedSigner preserves the global trust configuration for existing
+// fleets, including legacy Ed25519 if explicitly configured.
+// Deprecated: use LoadPQAcceleratedSigner with independent PQ pins.
 func LoadAcceleratedSigner(dir string, wantScheme protocol.SignatureScheme) (Signer, func(), error) {
-	manifest, err := LoadPluginManifest(dir)
-	if err != nil {
-		return nil, nil, err
-	}
-	binPath := filepath.Join(dir, manifest.Binary)
-	bin, err := os.ReadFile(binPath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrPluginNotFound, err)
-	}
+	return (releaseTrust{pq: VendorPQReleaseKeys, legacy: VendorReleaseKey}).load(dir, wantScheme)
+}
 
-	// 1. Hash check against manifest.
+func (trust releaseTrust) readVerified(dir string) ([]byte, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPluginNotFound, err)
+	}
+	defer root.Close()
+	m, err := loadManifest(root)
+	if err != nil {
+		return nil, err
+	}
+	bin, err := readPackageFile(root, m.Binary, 128<<20)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPluginNotFound, err)
+	}
 	sum := sha256.Sum256(bin)
-	if manifest.SHA256 != hex.EncodeToString(sum[:]) {
-		return nil, nil, fmt.Errorf("%w: binary hash mismatch", ErrPluginIntegrity)
+	if m.SHA256 != hex.EncodeToString(sum[:]) {
+		return nil, fmt.Errorf("%w: binary hash mismatch", ErrPluginIntegrity)
 	}
+	if err := trust.verify(m, root, bin, sum[:]); err != nil {
+		return nil, err
+	}
+	return bin, nil
+}
 
-	// 2. Detached release signature (Ed25519 fleet key over the digest,
-	// or a configured PQC release key over the full binary).
-	if err := verifyPluginSignature(manifest, dir, bin, sum[:]); err != nil {
+func (trust releaseTrust) load(dir string, wantScheme protocol.SignatureScheme) (Signer, func(), error) {
+	bin, err := trust.readVerified(dir)
+	if err != nil {
 		return nil, nil, err
 	}
-
-	// 3. Execute exactly the verified bytes: stage a private temp copy
+	// Execute exactly the verified bytes: stage a private temp copy
 	// (0700, not in the plugin dir, which may be a read-only mount) and
 	// run that. The copy is removed once the plugin has started — the
 	// kernel keeps the inode alive for the running process — so a
@@ -92,8 +105,8 @@ func LoadAcceleratedSigner(dir string, wantScheme protocol.SignatureScheme) (Sig
 	}
 	defer os.Remove(staged)
 
-	// 4. Handshake via the plugin protocol (stdout handshake line, then
-	// JSON-RPC over a unix socket).
+	// Handshake via the plugin protocol (stdout handshake line, then
+	// JSON-RPC over inherited pipes or a legacy Unix socket).
 	client, err := plugin.Dial(staged)
 	if err != nil {
 		return nil, nil, fmt.Errorf("crypto: plugin dial: %w", err)
@@ -106,21 +119,8 @@ func LoadAcceleratedSigner(dir string, wantScheme protocol.SignatureScheme) (Sig
 	return signer, func() { signer.Close() }, nil
 }
 
-// verifyPluginSignature checks the detached binary.sig for a plugin
-// package. Two formats are accepted, mirroring the release tooling:
-//
-//   - Classic: manifest carries no release scheme; binary.sig is the
-//     Ed25519 fleet-key signature over the SHA-256 digest (the existing
-//     fleet contract, kept so already-shipped packages keep loading).
-//   - PQC: manifest declares release_scheme + release_pubkey; binary.sig
-//     is a pure FIPS 204/205 signature (ML-DSA/SLH-DSA) over the FULL
-//     binary bytes. A SHA-256 collision can therefore never frame a
-//     different binary under a PQC-signed release. Verification is
-//     open-source (crypto.Registry) and the key must be one the node was
-//     configured with — a package self-declaring an unknown key is
-//     rejected even if its bytes match.
-func verifyPluginSignature(m *PluginManifest, dir string, bin, digest []byte) error {
-	sig, err := os.ReadFile(filepath.Join(dir, PluginSignatureFile))
+func (trust releaseTrust) verify(m *PluginManifest, root *os.Root, bin, digest []byte) error {
+	sig, err := readPackageFile(root, PluginSignatureFile, protocol.MaxSignatureSize)
 	if err != nil {
 		return fmt.Errorf("%w: missing %s", ErrPluginIntegrity, PluginSignatureFile)
 	}
@@ -136,10 +136,10 @@ func verifyPluginSignature(m *PluginManifest, dir string, bin, digest []byte) er
 		}
 		// The node only trusts release keys it was configured with.
 		var rk *ReleaseKey
-		for i := range VendorPQReleaseKeys {
-			if VendorPQReleaseKeys[i].Scheme == m.ReleaseScheme &&
-				string(VendorPQReleaseKeys[i].PublicKey) == string(keyBytes) {
-				rk = &VendorPQReleaseKeys[i]
+		for i := range trust.pq {
+			if trust.pq[i].Scheme == m.ReleaseScheme &&
+				bytes.Equal(trust.pq[i].PublicKey, keyBytes) {
+				rk = &trust.pq[i]
 				break
 			}
 		}
@@ -150,7 +150,7 @@ func verifyPluginSignature(m *PluginManifest, dir string, bin, digest []byte) er
 		// PQC release signatures stays consensus-independent of plugins.
 		reg := NewRegistry()
 		for _, suite := range []FullSuite{
-			NewMLDSA44(), NewMLDSA65(), NewMLDSA87(), NewSLHDSA128s(),
+			NewMLDSA44(), NewMLDSA65(), NewMLDSA87(), NewSLHDSA128s(), NewComposite(),
 		} {
 			if err := reg.Register(suite); err != nil {
 				return fmt.Errorf("%w: %v", ErrPluginIntegrity, err)
@@ -167,10 +167,10 @@ func verifyPluginSignature(m *PluginManifest, dir string, bin, digest []byte) er
 	}
 
 	// Classic Ed25519 fleet key over the digest.
-	if VendorReleaseKey == nil {
+	if m.ReleasePubKey != "" || len(trust.legacy) != ed25519.PublicKeySize {
 		return fmt.Errorf("%w: no vendor release key configured", ErrPluginIntegrity)
 	}
-	if !ed25519.Verify(VendorReleaseKey, digest, sig) {
+	if !ed25519.Verify(trust.legacy, digest, sig) {
 		return fmt.Errorf("%w: bad signature", ErrPluginIntegrity)
 	}
 	return nil
