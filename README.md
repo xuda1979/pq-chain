@@ -116,6 +116,14 @@ Confirm recipient addresses derive from composite keys before funding
 them. Use independent keys per network. The wire ID is still
 `pq-chain-devnet-0`, and an address alone does not reveal its scheme.
 
+## Peer handshake
+
+Clients send their v2 identity greeting first, as the bundled client
+already does. The server validates that greeting before creating its own
+signature. Third-party clients that wait for a server greeting must
+send first. Peer authorization is a separate policy. Only use application
+frames after both transcript proofs succeed.
+
 ## Optional accelerated signing
 
 Pin a dedicated release public key through a separate authenticated channel.

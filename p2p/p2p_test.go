@@ -708,6 +708,24 @@ func TestServerConnectionCapBoundsConcurrentHandlers(t *testing.T) {
 		t.Fatalf("dial third: %v", err)
 	}
 	defer nc3.Close()
+	// Queue a fully signed client greeting. An idle connection alone
+	// cannot distinguish a queued client from a server waiting for input.
+	client, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := client.Address()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello := &Handshake{Address: addr}
+	copy(hello.Nonce[:], randomNonce())
+	if err := client.signHandshake(newsuite(), hello); err != nil {
+		t.Fatal(err)
+	}
+	if err := newConn(nc3).writeRaw(hello.Marshal()); err != nil {
+		t.Fatal(err)
+	}
 	nc3.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 	var probe [1]byte
 	if _, err := nc3.Read(probe[:]); err == nil {
@@ -994,4 +1012,48 @@ func TestConcurrentRequestsSharePeer(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// A rejected greeting must never invoke the local signer. The authenticated
+// path, including the later transcript proof, is exercised by TestKxAuthRequired.
+func TestServerChecksGreetingBeforeSigning(t *testing.T) {
+	reg, fresh := testRegistry(t)
+	id, err := NewIdentity(fresh())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{cfg: Config{Registry: reg, Chain: newMemChain(1), NewSuite: func() crypto.Signer {
+		t.Fatal("selected a signer before checking the peer greeting")
+		return nil
+	}}, id: id}
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	done := make(chan error, 1)
+	go func() { done <- newConn(right).writeRaw([]byte("incomplete")) }()
+	if _, err := srv.acceptHandshake(left); err == nil {
+		t.Fatal("expected rejection")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServeReturnsAfterListenerClose(t *testing.T) {
+	srv, err := Listen(Config{}, nil, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); srv.Serve(ctx) }()
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server kept accepting after close")
+	}
 }

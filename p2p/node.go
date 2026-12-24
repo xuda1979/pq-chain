@@ -184,7 +184,9 @@ func (c *conn) writeFrame(m *Message) error {
 // than the general maxFrame: an unauthenticated peer cannot force a large
 // allocation before it has proven anything.
 func readRaw(r *bufio.Reader, nc net.Conn, timeout time.Duration) ([]byte, error) {
-	nc.SetReadDeadline(time.Now().Add(timeout))
+	if err := nc.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return nil, fmt.Errorf("p2p: handshake read deadline: %w", err)
+	}
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
 		return nil, fmt.Errorf("p2p: read length: %w", err)
@@ -278,6 +280,9 @@ func (s *Server) Serve(ctx context.Context) {
 		nc, err := s.ln.Accept()
 		if err != nil {
 			<-sem
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -349,13 +354,9 @@ func (s *Server) serve(m *Message) (*Message, error) {
 // the peer considered established and its frames are encrypted.
 func (s *Server) acceptHandshake(nc net.Conn) (*Peer, error) {
 	c := newConn(nc)
-	oh, err := s.ownHandshake()
-	if err != nil {
-		return nil, err
-	}
-	if err := c.writeRaw(oh.Marshal()); err != nil {
-		return nil, err
-	}
+	// Existing clients send first. Check their bounded opening message
+	// before spending a local signature. This is only preliminary admission.
+	// The later proof still binds the identity to this specific session.
 	raw, err := readRaw(c.r, nc, handshakeTimeout)
 	if err != nil {
 		return nil, err
@@ -365,6 +366,13 @@ func (s *Server) acceptHandshake(nc net.Conn) (*Peer, error) {
 		return nil, err
 	}
 	if err := ph.Verify(s.cfg.Registry); err != nil {
+		return nil, err
+	}
+	oh, err := s.ownHandshake()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.writeRaw(oh.Marshal()); err != nil {
 		return nil, err
 	}
 	// Hybrid key exchange (responder/encapsulating side).
@@ -419,8 +427,8 @@ func (c *Client) Dial(addr string) (*Peer, error) {
 		return nil, err
 	}
 	cc := newConn(nc)
-	// Both sides write their handshake before reading the peer's, so order
-	// here does not matter as long as we don't wait to read first.
+	// Always send first. This also interoperates with v2 servers that
+	// immediately sent a greeting before reading the client's message.
 	addr2, err := c.id.Address()
 	if err != nil {
 		nc.Close()
