@@ -208,19 +208,13 @@ func syncFollowerRetry(reg *crypto.Registry, ns func() crypto.Signer, addr strin
 // syncFollower2 syncs a follower that already holds some state (no fresh-chain
 // clone). Used for the idempotent re-sync phase.
 func syncFollower2(reg *crypto.Registry, ns func() crypto.Signer, addr string, st *state.State) (*state.State, error) {
-	id, err := p2p.NewIdentity(ns())
-	if err != nil {
-		return nil, err
-	}
-	cfg := p2p.Config{Version: p2p.ProtocolVersion, Registry: reg, NewSuite: ns, Chain: &memChain{}}
-	client := p2p.NewClient(cfg, id)
-	peer, err := client.Dial(addr)
+	peer, err := dialFollower(reg, ns, addr, &memChain{})
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
 	}
 	defer peer.Close()
 	_, err = p2p.Sync(peer, st.Height, 10, func(b *protocol.Block) error {
-		next, err := state.ApplyBlock(st, reg, b)
+		next, err := applyFollowerBlock(st, reg, b)
 		if err != nil {
 			return fmt.Errorf("apply block %d: %w", b.Header.Height, err)
 		}

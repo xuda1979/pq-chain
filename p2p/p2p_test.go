@@ -1057,3 +1057,28 @@ func TestServeReturnsAfterListenerClose(t *testing.T) {
 		t.Fatal("server kept accepting after close")
 	}
 }
+
+type unavailableSigner struct {
+	crypto.Signer
+	err error
+}
+
+func (s unavailableSigner) Sign(crypto.PrivateKey, []byte) (crypto.Signature, error) {
+	return nil, s.err
+}
+
+func TestClientSignsBeforeOpeningSocket(t *testing.T) {
+	reg, fresh := testRegistry(t)
+	id, err := NewIdentity(fresh())
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("signing device unavailable")
+	client := NewClient(Config{Registry: reg, Chain: newMemChain(1), NewSuite: func() crypto.Signer {
+		return unavailableSigner{fresh(), failure}
+	}}, id)
+	// A dial-first implementation would return a missing-port error.
+	if _, err := client.Dial("invalid-address"); !errors.Is(err, failure) {
+		t.Fatalf("expected a local signing error before network I/O, got %v", err)
+	}
+}

@@ -20,14 +20,8 @@ import (
 // production pattern of a node catching up from a trusted snapshot rather
 // than replaying history from block zero.
 func syncFollowerFrom(reg *crypto.Registry, ns func() crypto.Signer, addr string, start *state.State) (*state.State, error) {
-	id, err := p2p.NewIdentity(ns())
-	if err != nil {
-		return nil, err
-	}
 	chain := &memChain{}
-	cfg := p2p.Config{Version: p2p.ProtocolVersion, Registry: reg, NewSuite: ns, Chain: chain}
-	client := p2p.NewClient(cfg, id)
-	peer, err := client.Dial(addr)
+	peer, err := dialFollower(reg, ns, addr, chain)
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
 	}
@@ -35,7 +29,7 @@ func syncFollowerFrom(reg *crypto.Registry, ns func() crypto.Signer, addr string
 
 	st := start.Clone()
 	_, err = p2p.Sync(peer, st.Height, 10, func(b *protocol.Block) error {
-		next, err := state.ApplyBlock(st, reg, b)
+		next, err := applyFollowerBlock(st, reg, b)
 		if err != nil {
 			return fmt.Errorf("apply block %d: %w", b.Header.Height, err)
 		}

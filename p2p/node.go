@@ -422,56 +422,57 @@ func NewClient(cfg Config, id *Identity) *Client {
 // Dial connects to addr and performs the client-side handshake, returning
 // a verified Peer ready for requests.
 func (c *Client) Dial(addr string) (*Peer, error) {
-	nc, err := net.DialTimeout("tcp", addr, dialTimeout)
-	if err != nil {
-		return nil, err
-	}
-	cc := newConn(nc)
-	// Always send first. This also interoperates with v2 servers that
-	// immediately sent a greeting before reading the client's message.
+	// Finish the local signature before opening a socket. Under load,
+	// SLH-DSA signing can otherwise consume the remote greeting deadline.
+	// Each attempt has a fresh nonce, with a separate transcript proof below.
 	addr2, err := c.id.Address()
 	if err != nil {
-		nc.Close()
 		return nil, err
 	}
 	oh := &Handshake{Address: addr2, Height: c.cfg.Chain.Height()}
 	copy(oh.Nonce[:], randomNonce())
 	if err := c.id.signHandshake(c.cfg.NewSuite(), oh); err != nil {
-		nc.Close()
+		return nil, fmt.Errorf("p2p: sign greeting: %w", err)
+	}
+	opening := oh.Marshal()
+	nc, err := net.DialTimeout("tcp", addr, dialTimeout)
+	if err != nil {
 		return nil, err
 	}
-	if err := cc.writeRaw(oh.Marshal()); err != nil {
+	cc := newConn(nc)
+	// Send first even when the remote v2 server also sends immediately.
+	if err := cc.writeRaw(opening); err != nil {
 		nc.Close()
-		return nil, err
+		return nil, fmt.Errorf("p2p: send greeting: %w", err)
 	}
 	raw, err := readRaw(cc.r, nc, handshakeTimeout)
 	if err != nil {
 		nc.Close()
-		return nil, err
+		return nil, fmt.Errorf("p2p: receive greeting: %w", err)
 	}
 	var sh Handshake
 	if err := sh.Unmarshal(raw); err != nil {
 		nc.Close()
-		return nil, err
+		return nil, fmt.Errorf("p2p: decode greeting: %w", err)
 	}
 	if err := sh.Verify(c.cfg.Registry); err != nil {
 		nc.Close()
-		return nil, err
+		return nil, fmt.Errorf("p2p: verify greeting: %w", err)
 	}
 	// Hybrid key exchange (initiator/decapsulating side).
 	if err := cc.exchangeKx(false); err != nil {
 		nc.Close()
-		return nil, err
+		return nil, fmt.Errorf("p2p: exchange keys: %w", err)
 	}
 	// Bind the KX to both verified identities; peer's signature is required
 	// before any application frame is accepted.
 	if err := cc.sendKxAuth(c.id, c.cfg.NewSuite, oh.Address, sh.Address); err != nil {
 		cc.close()
-		return nil, err
+		return nil, fmt.Errorf("p2p: send identity proof: %w", err)
 	}
 	if err := cc.verifyKxAuth(c.cfg.Registry, sh.Scheme, sh.PublicKey, sh.Address, oh.Address); err != nil {
 		cc.close()
-		return nil, err
+		return nil, fmt.Errorf("p2p: verify identity proof: %w", err)
 	}
 	return &Peer{id: sh.Address, conn: cc, height: sh.Height}, nil
 }

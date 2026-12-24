@@ -54,20 +54,14 @@ func startSeeds(t *testing.T, reg *crypto.Registry, ctors []func() crypto.Signer
 // syncChain walks a follower from genesis (or a snapshot clone) through the
 // peer and returns the resulting state. Any error aborts.
 func syncChain(reg *crypto.Registry, ns func() crypto.Signer, addr string, start *state.State, step uint32) (*state.State, error) {
-	id, err := p2p.NewIdentity(ns())
-	if err != nil {
-		return nil, err
-	}
-	cfg := p2p.Config{Version: p2p.ProtocolVersion, Registry: reg, NewSuite: ns, Chain: &memChain{}}
-	client := p2p.NewClient(cfg, id)
-	peer, err := client.Dial(addr)
+	peer, err := dialFollower(reg, ns, addr, &memChain{})
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
 	}
 	defer peer.Close()
 	st := start.Clone()
 	_, err = p2p.Sync(peer, st.Height, step, func(b *protocol.Block) error {
-		next, err := state.ApplyBlock(st, reg, b)
+		next, err := applyFollowerBlock(st, reg, b)
 		if err != nil {
 			return fmt.Errorf("apply block %d: %w", b.Header.Height, err)
 		}
