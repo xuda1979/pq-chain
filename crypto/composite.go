@@ -10,10 +10,8 @@ import (
 // composite hybrid signature. It is the AND of ML-DSA-87 (FIPS 204,
 // lattice) and SLH-DSA-SHA2-128s (FIPS 205, hash-based) over the same
 // message: a composite signature is valid only if BOTH component
-// signatures verify. An account keyed this way therefore stays secure
-// unless BOTH the lattice and the hash-based hardness assumptions are
-// broken at the same time — the strongest post-quantum posture the chain
-// offers, and the IETF hybrid-signature / NIST SP 800-227 construction.
+// signatures verify. Scheme 5 is a project-specific encoding. FIPS 204
+// and FIPS 205 specify the components individually.
 const CompositeSchemeMLDSA87SLHDSA128s = protocol.SchemeCompositeMLDSA87SLHDSA128s
 
 // Component sizes fixed by the FIPS parameter sets. The composite
@@ -108,8 +106,7 @@ func (s *CompositeSuite) Sign(sk PrivateKey, msg []byte) (Signature, error) {
 }
 
 // Verify accepts only if BOTH component signatures verify over the same
-// message. Any length mismatch or single component failure rejects the
-// whole signature, so a break in either family alone cannot forge.
+// message. Reject a length mismatch or a failure of either component.
 func (s *CompositeSuite) Verify(pk PublicKey, msg, sig Signature) error {
 	if err := s.validateKey(pk); err != nil {
 		return err
@@ -121,8 +118,7 @@ func (s *CompositeSuite) Verify(pk PublicKey, msg, sig Signature) error {
 	slhPK := pk[mldsa87PkLen:]
 	mlSig := sig[:mldsa87SigLen]
 	slhSig := sig[mldsa87SigLen:]
-	// Evaluate both; the AND means success requires both to pass. Both
-	// are always checked so timing does not depend on which failed.
+	// Verify both components and report a single failure.
 	mlErr := s.ml.Verify(mlPK, msg, mlSig)
 	slhErr := s.slh.Verify(slhPK, msg, slhSig)
 	if mlErr != nil || slhErr != nil {

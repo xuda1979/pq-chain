@@ -173,7 +173,7 @@ func TestMessageUnmarshalRejectsMalformed(t *testing.T) {
 	if err := (&Message{}).Unmarshal(mkGetHeaders(0)); err == nil {
 		t.Fatal("GetHeaders count 0 accepted")
 	}
-	if err := (&Message{}).Unmarshal(mkGetHeaders(MaxHeadersPerResponse+1)); err == nil {
+	if err := (&Message{}).Unmarshal(mkGetHeaders(MaxHeadersPerResponse + 1)); err == nil {
 		t.Fatal("GetHeaders count above limit accepted")
 	}
 	// Headers message announcing more than the per-response limit.
@@ -186,10 +186,10 @@ func TestMessageUnmarshalRejectsMalformed(t *testing.T) {
 	}
 	// Truncated messages (missing required fields) must error, not panic.
 	for _, trunc := range [][]byte{
-		{byte(MsgHello)},           // missing Version+Height
-		{byte(MsgGetBlock)},        // missing BlockHeight
-		{byte(MsgBlock)},           // missing block body
-		{byte(MsgKxAuth)},          // missing signature bytes
+		{byte(MsgHello)},    // missing Version+Height
+		{byte(MsgGetBlock)}, // missing BlockHeight
+		{byte(MsgBlock)},    // missing block body
+		{byte(MsgKxAuth)},   // missing signature bytes
 	} {
 		if err := (&Message{}).Unmarshal(trunc); err == nil {
 			t.Fatalf("truncated message %x accepted", trunc)
@@ -708,6 +708,24 @@ func TestServerConnectionCapBoundsConcurrentHandlers(t *testing.T) {
 		t.Fatalf("dial third: %v", err)
 	}
 	defer nc3.Close()
+	// Queue a fully signed client greeting. An idle connection alone
+	// cannot distinguish a queued client from a server waiting for input.
+	client, err := NewIdentity(newsuite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := client.Address()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello := &Handshake{Address: addr}
+	copy(hello.Nonce[:], randomNonce())
+	if err := client.signHandshake(newsuite(), hello); err != nil {
+		t.Fatal(err)
+	}
+	if err := newConn(nc3).writeRaw(hello.Marshal()); err != nil {
+		t.Fatal(err)
+	}
 	nc3.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 	var probe [1]byte
 	if _, err := nc3.Read(probe[:]); err == nil {
@@ -963,5 +981,104 @@ func TestWriteRawSetsHandshakeWriteDeadline(t *testing.T) {
 	}
 	if !bw.deadlineSet {
 		t.Fatal("writeRaw did not set a write deadline; a stalled peer could block the handshake indefinitely")
+	}
+}
+
+func TestConcurrentRequestsSharePeer(t *testing.T) {
+	const n = 32
+	reg, suite := testRegistry(t)
+	srv, cancel := setUpServer(t, reg, suite, newMemChain(n))
+	defer cancel()
+	id, err := NewIdentity(suite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(Config{Version: ProtocolVersion, Registry: reg, NewSuite: suite, Chain: newMemChain(0)}, id)
+	peer, err := client.Dial(srv.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			want := uint64(i + 1)
+			block, err := GetBlock(peer, want)
+			if err != nil {
+				t.Errorf("block %d: %v", want, err)
+			} else if block.Header.Height != want {
+				t.Errorf("requested height %d, received %d", want, block.Header.Height)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// A rejected greeting must never invoke the local signer. The authenticated
+// path, including the later transcript proof, is exercised by TestKxAuthRequired.
+func TestServerChecksGreetingBeforeSigning(t *testing.T) {
+	reg, fresh := testRegistry(t)
+	id, err := NewIdentity(fresh())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{cfg: Config{Registry: reg, Chain: newMemChain(1), NewSuite: func() crypto.Signer {
+		t.Fatal("selected a signer before checking the peer greeting")
+		return nil
+	}}, id: id}
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	done := make(chan error, 1)
+	go func() { done <- newConn(right).writeRaw([]byte("incomplete")) }()
+	if _, err := srv.acceptHandshake(left); err == nil {
+		t.Fatal("expected rejection")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServeReturnsAfterListenerClose(t *testing.T) {
+	srv, err := Listen(Config{}, nil, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); srv.Serve(ctx) }()
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server kept accepting after close")
+	}
+}
+
+type unavailableSigner struct {
+	crypto.Signer
+	err error
+}
+
+func (s unavailableSigner) Sign(crypto.PrivateKey, []byte) (crypto.Signature, error) {
+	return nil, s.err
+}
+
+func TestClientSignsBeforeOpeningSocket(t *testing.T) {
+	reg, fresh := testRegistry(t)
+	id, err := NewIdentity(fresh())
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("signing device unavailable")
+	client := NewClient(Config{Registry: reg, Chain: newMemChain(1), NewSuite: func() crypto.Signer {
+		return unavailableSigner{fresh(), failure}
+	}}, id)
+	// A dial-first implementation would return a missing-port error.
+	if _, err := client.Dial("invalid-address"); !errors.Is(err, failure) {
+		t.Fatalf("expected a local signing error before network I/O, got %v", err)
 	}
 }

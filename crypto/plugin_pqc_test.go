@@ -197,7 +197,7 @@ func TestPluginPQCSLHDSAAcceptance(t *testing.T) {
 	}
 	if err := verifyPluginSignature(&PluginManifest{
 		Name: "t", Version: "1", Vendor: "T", Binary: "p",
-		SHA256: hex.EncodeToString(sum[:]),
+		SHA256:        hex.EncodeToString(sum[:]),
 		ReleaseScheme: protocol.SchemeSLHDSA128s,
 		ReleasePubKey: hex.EncodeToString(pub),
 	}, dir, bin, sum[:]); err != nil {
@@ -257,4 +257,14 @@ func itoa(i int) string {
 		i /= 10
 	}
 	return string(b[pos:])
+}
+
+// Exercise the legacy global configuration with a separately provided manifest.
+func verifyPluginSignature(m *PluginManifest, dir string, bin, digest []byte) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return (releaseTrust{pq: VendorPQReleaseKeys, legacy: VendorReleaseKey}).verify(m, root, bin, digest)
 }

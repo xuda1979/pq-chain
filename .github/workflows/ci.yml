@@ -1,0 +1,59 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [launch]
+permissions:
+  contents: read
+env:
+  GOTOOLCHAIN: local
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Check pinned dependencies and vendor tree
+        run: |
+          go mod download
+          go mod verify
+          go mod vendor -o "$RUNNER_TEMP/vendor"
+          diff -qr vendor "$RUNNER_TEMP/vendor"
+          git diff --exit-code -- go.mod go.sum
+      - run: go vet ./... && go build ./...
+      - run: go test -count=1 -timeout 45m ./...
+      - run: ./scripts/check-acvp.sh
+      - name: Check known advisories
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+  race:
+    strategy:
+      fail-fast: false
+      matrix:
+        workload: [suite, heavy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Run race tests
+        env:
+          WORKLOAD: ${{ matrix.workload }}
+        run: |
+          heavy='^TestE2EHeavyScaleManyNodesLongLoad$'
+          if [ "$WORKLOAD" = heavy ]; then
+            go test -list "$heavy" ./e2e | grep -Eq "$heavy"
+            go test -race -count=1 -timeout 80m -run "$heavy" ./e2e
+          else
+            go test -race -count=1 -timeout 80m -skip "$heavy" ./...
+          fi

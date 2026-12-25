@@ -5,15 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/xuda1979/pq-chain/protocol"
 )
 
 // PluginManifest describes an optional accelerated crypto plugin. The
-// manifest travels next to the plugin binary and is signed by the vendor
-// release key. Loading is strictly opt-in: without a plugin, nodes use the
+// manifest is unsigned metadata. Only the executable is authenticated.
+// Loading is strictly opt-in: without a plugin, nodes use the
 // open-source reference implementations for everything.
 type PluginManifest struct {
 	// Name is a human-readable plugin name.
@@ -50,7 +52,16 @@ var ErrBadManifest = errors.New("crypto: bad plugin manifest")
 // LoadPluginManifest reads and validates a plugin manifest (manifest.json)
 // from dir. It does not load code; it only parses metadata.
 func LoadPluginManifest(dir string) (*PluginManifest, error) {
-	data, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPluginNotFound, err)
+	}
+	defer root.Close()
+	return loadManifest(root)
+}
+
+func loadManifest(root *os.Root) (*PluginManifest, error) {
+	data, err := readPackageFile(root, "manifest.json", 64<<10)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPluginNotFound, err)
 	}
@@ -63,7 +74,7 @@ func LoadPluginManifest(dir string) (*PluginManifest, error) {
 	}
 	// The manifest names the binary relative to the plugin dir; reject
 	// anything that escapes it (absolute paths, "..", separators).
-	if filepath.IsAbs(m.Binary) || m.Binary != filepath.Clean(filepath.Base(m.Binary)) {
+	if !filepath.IsLocal(m.Binary) || m.Binary == "." || strings.ContainsAny(m.Binary, "/\\:\x00") {
 		return nil, fmt.Errorf("%w: binary %q must be a plain file name", ErrBadManifest, m.Binary)
 	}
 	if len(m.SHA256) != 64 {
@@ -72,5 +83,40 @@ func LoadPluginManifest(dir string) (*PluginManifest, error) {
 	if _, err := hex.DecodeString(m.SHA256); err != nil {
 		return nil, fmt.Errorf("%w: sha256 is not hex: %w", ErrBadManifest, err)
 	}
+	if (m.ReleaseScheme == 0) != (m.ReleasePubKey == "") {
+		return nil, fmt.Errorf("%w: release scheme and key must appear together", ErrBadManifest)
+	}
 	return &m, nil
+}
+
+// Keep reads under the supplied package root and bound allocations even if
+// a regular file grows after stat. Package directories must be locally staged.
+func readPackageFile(root *os.Root, name string, limit int64) ([]byte, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, fmt.Errorf("expected a regular file of at most %d bytes", limit)
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	actual, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, actual) || !actual.Mode().IsRegular() {
+		return nil, errors.New("package file changed during open")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit || len(raw) == 0 {
+		return nil, errors.New("invalid package file size")
+	}
+	return raw, nil
 }

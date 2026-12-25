@@ -20,9 +20,8 @@ import (
 // ML-DSA weakening: the tip-of-chain hedge binds an SLH-DSA key to the
 // account while the chain still verifies ML-DSA.
 //
-// Only the SHA2-128s "small" parameter set fits the consensus signature
-// cap (7856 bytes < MaxSignatureSize 8192); the "fast" variant and all
-// category 3/5 parameter sets have larger signatures.
+// Its 7,856-byte signature fits alongside ML-DSA-87 within the 16 KiB
+// on-chain signature limit.
 type SLHDSASuite struct {
 	scheme protocol.SignatureScheme
 	id     slhdsa.ID

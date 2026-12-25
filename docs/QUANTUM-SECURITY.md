@@ -1,8 +1,21 @@
 # Quantum Security Posture — PQ Chain
 
-Status: **Working draft** — cryptographic posture audit snapshot, 2026-12-09.
-Scope: the open-core protocols in this repository plus the private
-enterprise modules (`pq-chain-private`) that plug into it.
+## Operating guidance
+
+The optional composite profile in [the README](../README.md) enforces
+both signatures through a sealed registry, including the destination of
+a rotation. Changing policy without coordinated activation can split the
+network. Existing mixed networks retain their verification rules.
+
+For plugin releases, use explicit PQ pins with `LoadPQAcceleratedSigner`.
+Pin keys out of band. Only the executable is signed. Neither manifest
+metadata nor signing a binary establishes that the program is safe.
+The older global-key API can still trust an explicitly configured Ed25519 key.
+
+**Scope of the historical notes below.** Sections 1–6 record earlier
+engineering work. They are not an audit, validation certificate, service
+guarantee or current deployment instructions. Section 7 defines the
+security claims of the present implementation.
 
 ## 1. Threat model
 
@@ -25,10 +38,10 @@ Audited 2026-12-09 against the shipped code (both repos), Go 1.27.3 stdlib.
 | Area | Primitive | Quantum status | Assessment |
 |---|---|---|---|
 | Chain signatures | ML-DSA-44/65/87 (FIPS 204, stdlib `crypto/mldsa`) | PQC (lattice) | ✅ consensus-critical, open verification |
-| Chain hashing | SHA-256 (FIPS 180-4) | Collision 128-bit under Grover | ✅ adequate for commitment/Merkle; see §4 F1 |
+| Chain hashing | SHA-256 (FIPS 180-4) | Consensus hash | ✅ adequate for commitment/Merkle; see §4 F1 |
 | Address derivation | SHA-256(scheme ‖ pk) | collision-resistant | ✅ scheme byte prevents cross-alg replay |
 | P2P identity handshake | ML-DSA signature over (addr, scheme, nonce) | PQC | ✅ authenticates; session transcript-bound via KX auth (§3 F1) |
-| P2P session | **hybrid X25519 + ML-KEM-1024** KX, HKDF transcript-bound, AES-256-GCM per-frame AEAD | PQC + classic hybrid | ✅ **F1+F8 done** — forward secrecy + category-5 quantum-safe |
+| P2P session | **hybrid X25519 + ML-KEM-1024** KX, HKDF transcript-bound, AES-256-GCM per-frame AEAD | PQC + classic hybrid | ✅ **F1+F8 done** — ephemeral keys and a hybrid exchange |
 | Plugin integrity | SHA-256 binary hash + release signature over the FULL binary: **PQC (ML-DSA/SLH-DSA)** or grandfathered Ed25519 | PQC (FIPS 204/205) default; Ed25519 kept for fleet | ✅ **F3 done** — PQC release signing; classic key grandfathered, revocation-scheduled |
 | Remote signer (private) | **hybrid X25519 + ML-KEM-1024** KX + fleet-key transcript proof | PQC + classic hybrid | ✅ **F1+F8 done** — encrypted + server-authenticated (pinned) |
 | Accel engine | ML-DSA via stdlib, CSPRNG keys | PQC | ✅ |
@@ -204,9 +217,8 @@ signature AND a hash-based signature over the same message are valid.
 hybrid signature — the AND of **ML-DSA-87** (FIPS 204, NIST category 5,
 lattice) and **SLH-DSA-SHA2-128s** (FIPS 205, hash-based, no lattice
 structure) over the same message. A composite signature is valid only
-when *both* component signatures verify; the hedge therefore holds as
-long as *either* family remains secure. This is the NIST SP 800-227 /
-IETF hybrid-signature posture ("security holds unless BOTH break").
+when both component signatures verify. Scheme 5 is specific to this
+project. NIST SP 800-227 concerns key encapsulation.
 
 - **Encoding** (`crypto/composite.go`): public key = ML-DSA-87 pk ‖
   SLH-DSA pk = `2592‖32` = **2624 bytes**; private key = `32‖64` = **96
@@ -274,49 +286,28 @@ intact.
 remains SLH-DSA-SHA2-128s (category 1), because the next category up
 (SLH-DSA-192s, 16224-byte sig) or 256s (29792-byte sig) would inflate the
 12483-byte composite signature to ~20.8 KB / ~34.4 KB and force a large
-`MaxSignatureSize` increase. The AND-composition means the composite's
-effective break-resistance is already "both lattice AND hash must fall";
-the lattice leg carries category 5. Empirically the hash leg's
-SHA-256-based security is the conservative bound — an accepted,
-documented residual, unchanged from F7.
+`MaxSignatureSize` increase. Component categories do not assign an
+overall security category to the composite protocol.
 
-### F9 (medium, latent) — Transport AEAD nonce could be reused under concurrent writers — ✅ DONE
+### F9 — Encrypted session lifetime
 
-An independent adversarial review (2026-12-11) found that
-`Transport.WriteFrame` read `sendSeq`, built the AES-GCM nonce, and ran
-`aead.Seal` **outside** the session mutex; only the socket write and the
-`sendSeq++` were inside it. Two goroutines calling `WriteFrame` on one
-`Transport` could therefore both read the same `sendSeq` and seal two
-different plaintexts under the **same (key, nonce)** — the catastrophic
-AES-GCM failure (keystream reuse → plaintext recovery and tag forgery).
+The two directions have separate I/O locks. The sender consumes its
+counter before writing. Partial writes, failed reads, authentication
+failures and budget exhaustion retire both keys. The caller must close
+the underlying connection and repeat the authenticated handshake. Close
+does not cancel an already sealed write. Set frame limits and timeouts
+before the first protected frame.
 
-This was **not reachable through the shipped node today** (p2p uses a
-single writer per connection: the server `handle` loop and the client
-request loop are each single-goroutine), so it is a latent defect, not a
-live break. But the mutex exists specifically to make header+body writes
-atomic, so the API implied concurrency safety it did not deliver.
+Operational limits are 2^24 frames or 64 GiB of plaintext **per direction**,
+whichever comes first. They are local session rotation settings. The v2
+wire format stays unchanged. See `crypto/transport_lifecycle_test.go` for
+short writes, concurrent reads, usage limits and close behavior.
 
-**Now:** the critical section spans the full
-`seq-read → nonce-build → Seal → write → sendSeq++` sequence, so two
-concurrent writers can never share a nonce. Regression test
-`TestWriteFrameConcurrentNonceSafety` (8 writers × 50 frames) recovers
-exactly 400 distinct payloads with no loss/duplication and is clean under
-`-race` (which would also catch the former data race on `sendSeq`). Whole
-public + private suites re-green under `-race`.
+### F5 — Hash choice
 
-> Review outcome: no critical/high findings. Remaining items are
-> documented residuals (authenticated-KX is the caller's contract;
-> ephemeral private keys are short-lived and not explicitly wiped;
-> randomized ML-DSA signing is nonce-guarded by the account nonce).
-
-### F5 (low) — Hash function choice
-
-SHA-256 gives 128-bit post-quantum collision security, which is within
-published CNSA 2.0 guidance (SHA-384+ / SHA3-256 at least for hashing).
-For blockchain commitments a 256-bit output is binding at 128-bit
-collision security — acceptable, but §4's CNSA 2.0 mapping notes
-SHA-512/384 as the closer-for-budget option if consensus ever needs
-to revisit hashes. No action without a hard fork.
+SHA-256 remains part of the consensus format. A hash transition requires
+review, migration and network-wide agreement. This project claims no
+specific quantum collision strength or compliance level for the ledger.
 
 ### F6 (low) — Address = plain hash of public key
 
@@ -694,7 +685,7 @@ which is not practical. No action.
     with a long-lived *fleet identity key* (`deploy/genkeys.sh` →
     `keys/fleet.json`, pinned by clients as `keys/fleet-pub.hex`). This is
     the server-authentication **root** for the whole tier, yet it was a bare
-    ML-DSA-65 (cat-3) key while the chain mandates cat-5 composite. A
+    ML-DSA-65 (cat-3) key while the optional profile requires composite signatures. A
     single-family, lattice-only cat-3 root undercut the "absolutely safest"
     mandate: one cryptanalytic break would let an impostor forge the server
     identity for every session.
@@ -744,70 +735,46 @@ which is not practical. No action.
 - Final: full `go test ./...` both repos + `go vet` + `-race` on the
   new paths; receipts recorded.
 
-## 7. What "quantum-proof" actually means here (honest scope)
+## 7. Assurance and limits
 
-**No deployed cryptosystem can be *proved* 100% secure against a
-quantum adversary.** Security is a bet on hardness assumptions, not a
-theorem about an adversary we cannot rule out. Any vendor claiming a
-"100% quantum-proof" system is overstating; the defensible claim is a
-**defense-in-depth posture that no single plausible cryptanalytic
-break defeats at once.** This section states exactly what PQ Chain buys
-you and what it does not.
+The implementation uses the Go standard library for ML-DSA and ML-KEM,
+and pinned Cloudflare CIRCL for SLH-DSA. The [ML-DSA standard](https://csrc.nist.gov/pubs/fips/204/final)
+and [hash-based signature standard](https://csrc.nist.gov/pubs/fips/205/final)
+specify individual algorithms. The [ML-KEM standard](https://csrc.nist.gov/pubs/fips/203/final)
+and [SP 800-227](https://csrc.nist.gov/pubs/sp/800/227/final) concern key
+establishment. These references confer no certification on this system.
 
-### 7.1 The guarantee we actually provide
+Scheme 5 checks ML-DSA-87 (category 5) and SLH-DSA-SHA2-128s (category 1).
+Both must verify. Its concatenation and the v2 X25519 + ML-KEM-1024
+exchange are application-specific. Neither has an independent security
+proof here. Use fresh dedicated keys, authenticate the transcript and
+check peer authorization separately. Do not infer the strength of an
+entire channel from one component. The public ledger does not provide
+transaction confidentiality.
 
-| Adversary capability | PQ Chain posture |
-|---|---|
-| Shor's algorithm against RSA/ECC | **Irrelevant** — no RSA/ECC on the chain. All keys are ML-DSA / SLH-DSA; all session KX is hybrid X25519 + ML-KEM-1024. Nothing classical-DLP is relied on. |
-| Grover's algorithm against SHA-256 | Quadratic speedup only: 256-bit hash retains ~128-bit security, within CNSA 2.0 guidance for commitments/Merkle. |
-| A *lattice* cryptanalytic break (breaks ML-DSA, ML-KEM) | Composite accounts (scheme 5) and SLH-DSA accounts survive; the composite sig is the **AND** of a lattice and a hash-based signature, so it fails only if *both* families fail. Transport stays safe on its X25519 leg. |
-| A *hash* cryptanalytic break (breaks SLH-DSA and SHA-256) | ML-DSA accounts survive; composite fails only with the lattice leg; the hybrid KX's ML-KEM leg survives. |
-| Harvest-now-decrypt-later on recorded traffic | Defeated by hybrid X25519 + **ML-KEM-1024** (category 5) with forward secrecy and transcript-bound authentication (§F1/F8). |
-| Signature forgery by a future CRQC | Requires breaking ML-DSA (lattice) **and** the hash family simultaneously for a composite account — no known quantum algorithm does this. |
-
-So the honest statement is: **PQ Chain is built entirely from
-post-quantum primitives and hedged across two independent hardness
-families, so it is not broken by any single known or foreseeable
-quantum attack, including a break of one whole family.** What it
-cannot promise is a mathematical proof against an *unknown* future
-cryptanalysis that breaks both lattice and hash assumptions at once —
-no system can, and the AND-composition is precisely the standard
-(NIST SP 800-227 / IETF hybrid) mitigation for that residual risk.
-
-### 7.2 Residual risks we document rather than hide
-
-- **Category-1 hash leg.** The composite's SLH-DSA half is
-  SLH-DSA-SHA2-128s (NIST level 1) to fit the signature cap; its
-  effective composite security is bounded by the lattice leg's
-  category 5 and the "both must break" rule. Bumping to a higher
-  SLH-DSA parameter set is a signature-size/fork trade-off (§F7
-  residual).
-- **Implementation bugs ≠ crypto breaks.** A correct proof about
-  ML-DSA says nothing about a bug in our serialization or state code.
-  That is why every claim here is backed by adversarial e2e tests
-  (§6) and an independent third-party audit is required before
-  mainnet (§F5/F6 roadmap, SECURITY.md).
+Manual checks include NIST sample verification cases, bidirectional
+OpenSSL interoperability for the signature components and negative
+controls for malformed inputs and configuration. Their scope is correctness
+under the tested conditions. Key custody, implementation side channels,
+distributed consensus, network identity, rollback protection, service
+capacity and external review remain deployment responsibilities. A usable
+devnet is no basis for entrusting real assets to this software.
 
 ## 8. Upgrading algorithms without touching holders' assets
 
-The chain is designed so that **replacing a signature algorithm never
-moves or risks an existing holder's funds.** The mechanism is key
-rotation under a fixed address, proven end-to-end by
-`e2e/upgrade_test.go` (`TestE2EAlgorithmUpgradePreservesAssets`).
+Key rotation changes the registered signing key under a fixed address.
+The mixed-scheme path is covered by `e2e/upgrade_test.go`. The composite
+profile only permits rotation to another composite key. Rotation requires
+the current key and incurs normal transaction fees.
 
-### 8.1 Why assets are safe across an algorithm change
+### 8.1 Signature and address binding
 
-- **Address ≠ key.** An account address is `SHA-256(scheme ‖ pk)`. It
-  is derived once at enrollment and is the permanent identity. A
-  rotation (`TxRegisterKey`) rebinds the account to a **new key and a
-  new scheme** while the address — and therefore its balance, stake,
-  unbonding and nonce — is untouched. The state machine never debits an
-  existing holder to perform a migration.
-- **Rotation is incumbent-authorized.** The rotation signature must
-  verify under the **old** registered key, and `SignBytes` commits to
-  the new key+scheme, so a rotation cannot be forged or replayed by a
-  third party or reused as a different transaction.
-- **Any family to any family.** The upgrade path in the test is
+- The address derives from the initial scheme and public key. Rotation
+  changes the registered key under that address. As with other transactions,
+  the nonce advances and the sender pays a fee.
+- The incumbent key signs the new key and destination scheme. The chain
+  checks this authorization and the account nonce before committing.
+- **Mixed networks.** The upgrade path in the test is
   ML-DSA-65 → ML-DSA-87 → SLH-DSA-128s → composite → ML-DSA-44, all at
   one address, with the holder transacting under each new key and
   retired keys rejected. Balance and total supply are conserved exactly
@@ -820,32 +787,19 @@ rotation under a fixed address, proven end-to-end by
    nodes — a coordinated hard-fork-class activation, exactly like F2/F7.
    Verification must be live network-wide *before* any migrated
    transaction is accepted, or honest nodes will reject it.
-2. **Holders rotate at their own pace.** Each holder submits a
+2. **Migrate before cutoff.** Each holder submits a
    `TxRegisterKey` from their old key, signing under the old scheme
    (still valid during the transition), binding the new key. Funds
    never leave the address.
 3. **Set a deprecation height.** After a published cutoff, the chain
-   stops accepting *new signatures* under the retired scheme. Accounts
-   that rotated are unaffected; accounts that did not are the operator's
-   documented risk surface, not a holder-asset loss.
+   stops accepting *new signatures* under the retired scheme. Warn holders well
+   in advance about the risk of losing access.
 4. **Treasury/validator long-lived keys rotate first**, since they are
    the highest-value targets.
 
-### 8.3 Timeliness caveat (the one thing rotation cannot fix)
+### 8.3 Rotation timing
 
-Rotation protects funds **only if it happens before the old scheme is
-actually broken.** If a scheme is broken *today*, a holder who has not
-yet rotated is exposed the moment the break lands — rotation is a
-forward-looking migration, not a retroactive shield. This is inherent to
-all signature schemes and is why:
-
-- the default strongest accounts use the **composite** scheme, which
-  survives a break of either single family (so the "rotate in time"
-  window is much wider); and
-- the roadmap keeps an **audited, monitored** posture so a cryptanalytic
-  advance is detected and migrated *before* it is exploitable.
-
-Rotation guarantees **no asset movement** during an upgrade; it cannot
-guarantee **no asset loss** for a holder who never upgrades after their
-scheme is fully broken. Both properties are stated plainly here so no
-holder is misled.
+Schedule migrations while holders can still authenticate with the
+incumbent key. Confirm control of the replacement key before rotation.
+Losing a private key or installing an unusable replacement may prevent
+future transfers. Unmigrated accounts may become inaccessible at cutoff.

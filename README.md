@@ -5,13 +5,11 @@
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![FIPS](https://img.shields.io/badge/FIPS-204-green.svg)](https://csrc.nist.gov/pubs/fips/204/final)
 
-**PQ Chain is a blockchain whose signatures, keys, and consensus are
-natively post-quantum (ML-DSA / FIPS 204) — not bolted on.**
-
-Post-quantum security is the highest-switching-cost migration in the
-industry's history: NIST finalized FIPS 204 in August 2024 and the US
-federal CNSA 2.0 deadlines run 2030–2033. PQ Chain is built for that
-migration at the protocol layer.
+PQ Chain is a development blockchain with open verification for ML-DSA
+([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)) and SLH-DSA
+([FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)). A separate network
+profile requires both signatures on every block and transaction. The
+protocol has no independent mainnet audit or certification.
 
 Everything a node needs to **validate the chain** is in this repository,
 in the open — Apache-2.0, `go get`-able, no closed-source dependencies
@@ -34,11 +32,9 @@ in the consensus path.
 
 **Verify is open, Sign may be accelerated.**
 
-Every transaction and block carries a standard ML-DSA signature. Any node
-built from this repository alone can fully validate every signature and
-every block. Optional plugins replace only the *generation* side
-(keygen/sign) with faster implementations — they are never in the
-consensus path.
+Validators use the registered public suite for every transaction and
+proposer signature. An optional plugin can generate signatures. It has
+access to any private key passed to it, so use only trusted software.
 
 ## Layout
 
@@ -68,57 +64,93 @@ store/      append-only block journal (crash-safe, flock writer exclusion)
 | Adversarial / hostile-peer behavior, fuzzing | ✅ tested (`-race`, fuzz decoders) |
 | Plugin ABI + signed-plugin loader | ✅ tested (subprocess round-trip) |
 | Public testnet | 🚧 next |
-| Third-party security audit | 🔜 scheduled before mainnet |
+| Third-party security audit | Required before mainnet |
 
 This repository defines, validates, transports and persists the chain:
 P2P sync, crash-safe storage and adversarial multi-node behavior are
-tested on this machine. What remains before mainnet is a public testnet
+covered by integration tests. What remains before mainnet is a public testnet
 and an independent third-party audit (see Security policy).
-
-## Why PQ Chain
-
-- **Native, not wrapped.** Signatures, addresses, key rotation, and
-  block headers are all ML-DSA. Existing projects retrofit one signature
-  scheme; PQ Chain is designed from the ground up around FIPS 204.
-- **Open verification is a guarantee, not a promise.** Any party can
-  validate any block using only this repository. The open-core split
-  keeps verification consensus-critical and open while allowing faster
-  signing as a commercial layer.
-- **Key rotation without address change.** Accounts can migrate
-  signature schemes without changing addresses — the property
-  custodians and enterprises actually need for the CNSA 2.0 window.
 
 ## Quick start
 
-Requires Go 1.27+ (stdlib crypto/mldsa).
+Use a supported, patched Go toolchain (tested with 1.27.5). The vendored
+tree supports offline builds. The interoperability checks are separate.
 
 ```sh
-make            # vet + test + build
-go test ./...   # includes a full plugin subprocess round-trip test
+go vet ./...
+go build ./...
+go test -timeout 45m -count=1 ./...
+go test -timeout 80m -race -count=1 ./...
+go test -tags openssl -run TestOpenSSLInteroperability ./crypto  # OpenSSL 3.5+
+./scripts/check-acvp.sh  # downloads pinned NIST sample vectors
 ```
 
-## Using an accelerated signer plugin (optional)
+## Requiring two signatures
+
+For a **new, coordinated development network**, use scheme 5 for all keys.
+Each signature contains both ML-DSA-87 and SLH-DSA-SHA2-128s over the same
+message. Genesis stake is deducted from the funded amount.
 
 ```go
-reg := crypto.NewRegistry()
-reg.Register(crypto.NewMLDSA65()) // always register the reference suite
-
-// Opt-in to a vendor plugin (hash + Ed25519 release-signature verified):
-signer, closeFn, err := crypto.LoadAcceleratedSigner(
-    "/path/to/plugin-dir", protocol.SchemeMLDSA65)
-if err == nil {
-    defer closeFn()
-    // use signer for high-throughput signing; verification unchanged
+// validatorPK is a fresh composite public key, authenticated out of band.
+genesis, registry, err := state.NewCompositeGenesis([]state.CompositeAllocation{
+    {PublicKey: validatorPK, Amount: 10 * state.MinStake, Stake: state.MinStake},
+})
+if err != nil {
+    return err
 }
+next, err := state.ApplyBlock(genesis, registry, block)
 ```
 
-A plugin is a directory containing:
+Use the returned sealed registry for validation, peer identities and journal
+replay. Recreate it with `crypto.NewCompositeRegistry()` on restart. Keep
+the registry separate from any permissive service configuration. It also
+restricts the destination scheme of key rotations. The lower-level
+`State.ApplyTransaction` performs accounting only and cannot authenticate
+transactions. Always validate blocks with `state.ApplyBlock`.
 
-- `accelerated-pqc-plugin` — the binary
-- `manifest.json` — name, version, schemes, SHA-256 of the binary
-- `binary.sig` — Ed25519 signature of the binary hash by the vendor key
+The original `NewGenesis` and `NewRegistry` APIs still permit mixed
+networks. **Do not switch one validator on an existing network.** A policy
+change requires an agreed activation and migration of existing keys.
+Confirm recipient addresses derive from composite keys before funding
+them. Use independent keys per network. The wire ID is still
+`pq-chain-devnet-0`, and an address alone does not reveal its scheme.
 
-Unsigned or hash-mismatched plugins are refused.
+## Peer handshake
+
+Clients send their v2 identity greeting first, as the bundled client
+already does. The server validates that greeting before creating its own
+signature. Third-party clients that wait for a server greeting must
+send first. Peer authorization is a separate policy. Only use application
+frames after both transcript proofs succeed.
+
+## Optional accelerated signing
+
+Pin a dedicated release public key through a separate authenticated channel.
+The release scheme identifies the publisher. The second argument selects
+the transaction algorithm that the plugin must report.
+
+```go
+pins := []crypto.ReleaseKey{{Scheme: protocol.SchemeMLDSA87, PublicKey: releasePK}}
+signer, closePlugin, err := crypto.LoadPQAcceleratedSigner(dir, protocol.SchemeMLDSA65, pins)
+if err != nil {
+    return err
+}
+defer closePlugin()
+```
+
+`crypto.VerifyPluginPackage(dir, pins)` checks without executing. The PQ
+loader verifies the same bytes it stages for execution. To require both
+families, supply only a scheme 5 release pin. The package contains a
+regular executable (up to 128 MiB), `manifest.json` (up to 64 KiB) and
+`binary.sig` (up to 16 KiB). The signature authenticates the executable.
+Manifest name, vendor and version remain advisory. Enforce rollback rules
+separately. Never derive a trust pin from the package itself.
+
+The legacy global loader can accept Ed25519 if explicitly configured.
+New plugins use inherited stdin/stdout pipes when negotiated, with logs on
+stderr. ABI 1 peers can still select a private Unix socket. Reconnect after
+session errors or usage limits. See [security scope](docs/QUANTUM-SECURITY.md).
 
 ## Open-source policy
 

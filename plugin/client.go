@@ -3,16 +3,12 @@
 // implement a compatible plugin in any language. The node is always the
 // client; the plugin is the server.
 //
-// Handshake (hashicorp go-plugin style):
-//
-//	1. Node spawns the plugin binary with env PLUGIN_UNIX_SOCKET_DIR set.
-//	2. Plugin creates a unix socket "<dir>/plugin.sock", listens, and
-//	   prints "PQPLUGIN1|<socket-path>|<abi-version>" on stdout.
-//	3. Node verifies ABI version == PluginABIVersion, then speaks
-//	   JSON-RPC over the socket.
-//
-// Every step is bounded by a deadline so a hung or malicious plugin can
-// never hang the node.
+// Dial gives every plugin a private PLUGIN_UNIX_SOCKET_DIR and offers
+// PQPLUGIN_RPC=stdio. A supporting plugin replies "PQPLUGIN1|stdio|1"
+// on stdout, then reserves stdin/stdout for JSON-RPC and logs to stderr.
+// A legacy plugin replies "PQPLUGIN1|<socket-path>|1" and receives
+// JSON-RPC over its private Unix socket. The response selects exactly
+// one channel. A failed negotiation or call is never retried.
 package plugin
 
 import (
@@ -25,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +33,12 @@ const PluginABIVersion = 1
 
 // HandshakePrefix is the first token of the plugin's stdout handshake.
 const HandshakePrefix = "PQPLUGIN1"
+
+const (
+	transportEnv     = "PQPLUGIN_RPC"
+	stdioMarker      = "stdio"
+	maxHandshakeLine = 4096
+)
 
 // Timeouts. Production nodes must not depend on third-party plugin
 // liveness: every plugin interaction is bounded.
@@ -77,167 +80,166 @@ const (
 // ErrHandshake is returned when the plugin fails the startup handshake.
 var ErrHandshake = errors.New("plugin: handshake failed")
 
-// Client is a connected plugin instance. It implements crypto.Signer via
-// the adapter in the crypto package. It is safe for concurrent use: RPCs
-// are serialized on one connection, each with its own deadline.
-type Client struct {
-	cmd     *exec.Cmd
-	conn    net.Conn
-	sockDir string
-	// stdinWrite stays open for the plugin's lifetime; closing it on
-	// Close signals the plugin (which watches stdin) to exit. If the
-	// node process dies without Close, the OS closes the pipe and the
-	// plugin still exits — no orphan processes across a fleet.
-	stdinWrite io.WriteCloser
-	mu         sync.Mutex
-	enc        *json.Encoder
-	dec        *json.Decoder
-	// nextID is only mutated under mu.
-	nextID uint64
-	// closeOnce makes Close idempotent.
-	closeOnce sync.Once
-	waitCh    chan struct{}
+type rpcStream interface {
+	io.ReadWriteCloser
+	SetDeadline(time.Time) error
 }
 
-// Dial starts the plugin binary, performs the handshake, and returns a
-// connected client. The plugin must be executable and speak ABI version 1.
-// On any failure the plugin process is killed and its temp dir removed —
-// Dial never leaks a process.
+// stdioRPC owns the parent ends of anonymous pipes. Keep the handshake
+// reader so that any buffered protocol bytes are preserved.
+type stdioRPC struct {
+	*bufio.Reader
+	stdout, stdin *os.File
+}
+
+func (p *stdioRPC) Write(b []byte) (int, error) { return p.stdin.Write(b) }
+
+func (p *stdioRPC) SetDeadline(deadline time.Time) error {
+	if err := p.stdout.SetReadDeadline(deadline); err != nil {
+		return err
+	}
+	return p.stdin.SetWriteDeadline(deadline)
+}
+
+func (p *stdioRPC) Close() error {
+	return errors.Join(p.stdin.Close(), p.stdout.Close())
+}
+
+// Client is a connected plugin instance. RPCs are serialized on one
+// channel, each with its own deadline.
+type Client struct {
+	cmd             *exec.Cmd
+	conn            rpcStream
+	pipes           *stdioRPC
+	sockDir         string
+	mu              sync.Mutex
+	enc             *json.Encoder
+	dec             *json.Decoder
+	nextID          uint64
+	closeOnce       sync.Once
+	waitCh, drainCh chan struct{}
+}
+
+// Dial starts a single plugin and requires an ABI 1 handshake. Keep
+// ownership of the parent pipe ends separate from cmd.Wait so that a
+// child exiting after its final write cannot truncate buffered data.
 func Dial(binPath string) (*Client, error) {
 	sockDir, err := os.MkdirTemp("", "pqplugin-")
 	if err != nil {
 		return nil, err
 	}
-	// From here on, any failure must clean up sockDir and the process.
-	pluginDied := false
-	cleanup := func(cmd *exec.Cmd) {
-		if cmd != nil && cmd.Process != nil {
-			cmd.Process.Kill()
-			cmd.Wait()
-		}
-		os.RemoveAll(sockDir)
-	}
-
 	cmd := exec.Command(binPath)
-	cmd.Env = append(os.Environ(), "PLUGIN_UNIX_SOCKET_DIR="+sockDir)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		os.RemoveAll(sockDir)
-		return nil, err
-	}
-	// stdin is a pipe the node keeps open for the plugin's lifetime. The
-	// plugin watches it and exits on EOF — this is the orphan-process
-	// defense when the node crashes without calling Close.
-	stdinWrite, err := cmd.StdinPipe()
-	if err != nil {
-		os.RemoveAll(sockDir)
-		return nil, err
-	}
+	cmd.Env = append(os.Environ(), "PLUGIN_UNIX_SOCKET_DIR="+sockDir, transportEnv+"="+stdioMarker)
 	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		os.RemoveAll(sockDir)
+	c := &Client{cmd: cmd, sockDir: sockDir}
+	ready := false
+	defer func() {
+		if !ready {
+			c.Close()
+		}
+	}()
+
+	childIn, stdin, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, childOut, err := os.Pipe()
+	if err != nil {
+		childIn.Close()
+		stdin.Close()
+		return nil, err
+	}
+	c.pipes = &stdioRPC{Reader: bufio.NewReaderSize(stdout, maxHandshakeLine), stdout: stdout, stdin: stdin}
+	cmd.Stdin, cmd.Stdout = childIn, childOut
+	err = cmd.Start()
+	// The node must not retain copies of the child's ends. EOF is the
+	// shutdown signal when either process exits.
+	childIn.Close()
+	childOut.Close()
+	if err != nil {
 		return nil, fmt.Errorf("plugin: start %s: %w", filepath.Base(binPath), err)
 	}
-
-	// The plugin owns sockDir once started; the node removes it on Close.
-	// If the handshake fails, cleanup does it.
-	lineReader := bufio.NewReader(stdout)
-	handshakeLine := make(chan string, 1)
-	go func() {
-		line, err := lineReader.ReadString('\n')
-		if err != nil {
-			// EOF/err: fall through to timeout below by sending nothing.
-			close(handshakeLine)
-			return
-		}
-		handshakeLine <- line
-		// Keep draining stdout for the plugin's lifetime: if the plugin
-		// logs after the handshake and nobody reads, the OS pipe buffer
-		// (64 KiB) fills and the plugin blocks — looking exactly like a
-		// hung plugin. Discarded output keeps the child running.
-		io.Copy(io.Discard, lineReader)
-	}()
-
-	var line string
-	select {
-	case l, ok := <-handshakeLine:
-		if !ok {
-			pluginDied = true
-		} else {
-			line = l
-		}
-	case <-time.After(HandshakeTimeout):
-		cleanup(cmd)
-		return nil, fmt.Errorf("%w: no handshake line within %s", ErrHandshake, HandshakeTimeout)
-	}
-	if pluginDied {
-		cleanup(cmd)
-		return nil, fmt.Errorf("%w: plugin exited before handshake", ErrHandshake)
-	}
-
-	parts := strings.Split(strings.TrimRight(line, "\r\n"), "|")
-	if len(parts) != 3 || parts[0] != HandshakePrefix {
-		cleanup(cmd)
-		return nil, fmt.Errorf("%w: bad handshake %q", ErrHandshake, line)
-	}
-	sockPath := parts[1]
-	// The plugin must create its socket inside the private temp dir the
-	// node gave it. Refuse anything else: a hostile or buggy plugin must
-	// not be able to point the node at an unrelated system socket.
-	if filepath.Dir(sockPath) != sockDir {
-		cleanup(cmd)
-		return nil, fmt.Errorf("%w: socket path %q outside %s", ErrHandshake, sockPath, sockDir)
-	}
-	var abi int
-	if _, err := fmt.Sscanf(parts[2], "%d", &abi); err != nil {
-		cleanup(cmd)
-		return nil, fmt.Errorf("%w: bad abi %q", ErrHandshake, parts[2])
-	}
-	if abi != PluginABIVersion {
-		cleanup(cmd)
-		return nil, fmt.Errorf("%w: plugin abi %d, node abi %d", ErrHandshake, abi, PluginABIVersion)
-	}
-
-	conn, err := net.Dial("unix", sockPath)
-	if err != nil {
-		cleanup(cmd)
-		return nil, fmt.Errorf("plugin: dial socket: %w", err)
-	}
-
-	waitCh := make(chan struct{})
+	c.waitCh = make(chan struct{})
 	go func() {
 		cmd.Wait()
-		close(waitCh)
+		close(c.waitCh)
 	}()
 
-	return &Client{
-		cmd:        cmd,
-		conn:       conn,
-		sockDir:    sockDir,
-		stdinWrite: stdinWrite,
-		enc:        json.NewEncoder(conn),
-		dec:        json.NewDecoder(bufio.NewReader(conn)),
-		waitCh:     waitCh,
-	}, nil
+	deadline := time.Now().Add(HandshakeTimeout)
+	if err := c.pipes.SetDeadline(deadline); err != nil {
+		return nil, fmt.Errorf("%w: set deadline: %v", ErrHandshake, err)
+	}
+	endpoint, err := readHandshake(c.pipes.Reader, sockDir)
+	if err != nil {
+		return nil, err
+	}
+	if endpoint == stdioMarker {
+		c.conn = c.pipes
+	} else {
+		info, err := os.Lstat(endpoint)
+		if err != nil || info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("%w: expected a Unix socket", ErrHandshake)
+		}
+		// Old plugins can log to stdout after the handshake. Drain it
+		// separately only for that transport.
+		if err := stdout.SetReadDeadline(time.Time{}); err != nil {
+			return nil, err
+		}
+		c.drainCh = make(chan struct{})
+		go func() {
+			io.Copy(io.Discard, c.pipes.Reader)
+			close(c.drainCh)
+		}()
+		dialer := net.Dialer{Deadline: deadline}
+		c.conn, err = dialer.Dial("unix", endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("plugin: dial socket: %w", err)
+		}
+	}
+	c.enc = json.NewEncoder(c.conn)
+	c.dec = json.NewDecoder(c.conn)
+	ready = true
+	return c, nil
 }
 
-// Close terminates the plugin process, closes the connection and removes
-// the plugin's temp socket directory. Safe to call multiple times.
+// readHandshake accepts one bounded line, including its terminator. The
+// ABI is an exact decimal token. A partial number or suffix is invalid.
+func readHandshake(reader *bufio.Reader, sockDir string) (string, error) {
+	line, err := reader.ReadSlice('\n')
+	if err != nil || len(line) > maxHandshakeLine {
+		return "", fmt.Errorf("%w: incomplete or oversized handshake", ErrHandshake)
+	}
+	parts := strings.Split(strings.TrimSuffix(string(line[:len(line)-1]), "\r"), "|")
+	if len(parts) != 3 || parts[0] != HandshakePrefix || parts[2] != strconv.Itoa(PluginABIVersion) {
+		return "", fmt.Errorf("%w: invalid greeting or ABI", ErrHandshake)
+	}
+	endpoint := parts[1]
+	if endpoint == stdioMarker {
+		return endpoint, nil
+	}
+	if filepath.Clean(endpoint) != endpoint || filepath.Dir(endpoint) != sockDir {
+		return "", fmt.Errorf("%w: invalid socket path", ErrHandshake)
+	}
+	return endpoint, nil
+}
+
+// Close ends both pipes, terminates and reaps the plugin, and removes
+// its private directory. It is safe to call concurrently with an RPC.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
-		if c.conn != nil {
+		if c.conn != nil && c.conn != c.pipes {
 			c.conn.Close()
 		}
-		// Closing stdin tells a well-behaved plugin to exit on its own;
-		// the Kill below is the backstop for plugins that don't watch.
-		if c.stdinWrite != nil {
-			c.stdinWrite.Close()
+		if c.pipes != nil {
+			c.pipes.Close()
 		}
-		if c.cmd != nil && c.cmd.Process != nil {
+		if c.waitCh != nil {
 			c.cmd.Process.Kill()
+			<-c.waitCh
 		}
-		// cmd.Wait is owned by the goroutine started in Dial.
-		<-c.waitCh
+		if c.drainCh != nil {
+			<-c.drainCh
+		}
 		if c.sockDir != "" {
 			os.RemoveAll(c.sockDir)
 		}
@@ -246,8 +248,8 @@ func (c *Client) Close() error {
 }
 
 // call performs one JSON-RPC round trip, serialized with a per-call
-// deadline. Concurrent calls queue on the mutex; each sets its own
-// conn deadline so one stuck call cannot poison later ones.
+// deadline. I/O or correlation errors retire the channel because a
+// late reply cannot safely be assigned to a subsequent request.
 func (c *Client) call(method string, params any, result any) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -270,13 +272,16 @@ func (c *Client) call(method string, params any, result any) error {
 		defer clear(b)
 	}
 	if err := c.conn.SetDeadline(time.Now().Add(CallTimeout)); err != nil {
+		c.Close()
 		return fmt.Errorf("plugin: %s: %w", method, err)
 	}
 	if err := c.enc.Encode(Request{ID: id, Method: method, Params: rawParams}); err != nil {
+		c.Close()
 		return fmt.Errorf("plugin: write %s: %w", method, err)
 	}
 	var resp Response
 	if err := c.dec.Decode(&resp); err != nil {
+		c.Close()
 		return fmt.Errorf("plugin: read %s: %w", method, err)
 	}
 	// F4 hygiene: on a successful decode the raw result may image key
@@ -284,6 +289,7 @@ func (c *Client) call(method string, params any, result any) error {
 	// Registered before the id/error checks so every late exit wipes it.
 	defer clear(resp.Result)
 	if resp.ID != id {
+		c.Close()
 		return fmt.Errorf("plugin: %s response id mismatch", method)
 	}
 	if resp.Error != "" {

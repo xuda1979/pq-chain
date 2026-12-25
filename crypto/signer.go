@@ -67,6 +67,7 @@ var (
 // entries are used by every node; signing entries are only used by key
 // holders.
 type Registry struct {
+	sealed bool
 	suites map[protocol.SignatureScheme]FullSuite
 }
 
@@ -78,6 +79,9 @@ func NewRegistry() *Registry {
 // Register adds a suite for its scheme. A scheme can be registered only
 // once; verification must be deterministic across the network.
 func (r *Registry) Register(s FullSuite) error {
+	if r.sealed {
+		return errors.New("crypto: registry is sealed")
+	}
 	if _, dup := r.suites[s.Scheme()]; dup {
 		return errors.New("crypto: scheme already registered")
 	}
@@ -126,4 +130,27 @@ func DeriveAddress(scheme protocol.SignatureScheme, pk PublicKey) (protocol.Addr
 	var addr protocol.Address
 	copy(addr[:], h.Sum(nil))
 	return addr, nil
+}
+
+// NewCompositeRegistry returns a sealed, scheme-5-only registry for a new
+// network. Use the same profile on every validator, for peer identities and
+// on replay. Switching a live network to this profile requires coordination.
+// NewRegistry retains the original mixed-scheme behavior.
+func NewCompositeRegistry() *Registry {
+	suite := NewComposite()
+	return &Registry{
+		suites: map[protocol.SignatureScheme]FullSuite{suite.Scheme(): suite},
+		sealed: true,
+	}
+}
+
+// CheckRegistrationScheme enforces the destination policy on rotation.
+// The signature itself still authenticates with the incumbent account key.
+// Ordinary registries keep their historical rotation rules.
+func (r *Registry) CheckRegistrationScheme(scheme protocol.SignatureScheme) error {
+	if r.sealed {
+		_, err := r.Verifier(scheme)
+		return err
+	}
+	return nil
 }

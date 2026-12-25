@@ -12,10 +12,10 @@ import (
 // ChainID identifies the chain to prevent replay across networks.
 const ChainID = "pq-chain-devnet-0"
 
-// HashSize is the length of a chain hash (SHA3-256 / SHA-256).
+// HashSize is the length of a chain hash (SHA-256).
 const HashSize = 32
 
-// AddressSize is the length of an account address (SHA3-256 of a public key).
+// AddressSize is the length of an account address (SHA-256 of scheme || key).
 const AddressSize = 32
 
 // SignatureScheme identifies the signature algorithm a key pair uses.
@@ -35,19 +35,13 @@ const (
 	// functions, not lattice structure, so a lattice cryptanalytic
 	// breakthrough against ML-DSA would not compromise it.
 	//
-	// Only the category-1 "s" (small) parameter set fits the consensus
-	// MaxSignatureSize of 8192 bytes (signature 7856 bytes); the other
-	// FIPS 205 parameter sets have signatures larger than the cap.
+	// Its 7,856-byte signature fits alongside ML-DSA-87 in scheme 5.
 	SchemeSLHDSA128s SignatureScheme = 4
 	// SchemeCompositeMLDSA87SLHDSA128s is a COMPOSITE (hybrid) signature:
 	// the AND of one lattice signature (ML-DSA-87, FIPS 204) and one
 	// hash-based signature (SLH-DSA-SHA2-128s, FIPS 205) over the same
 	// message. A composite signature verifies only if BOTH component
-	// signatures verify, so the account remains secure unless BOTH the
-	// lattice AND the hash-based hardness assumptions are broken at once.
-	// This is the strongest post-quantum posture: it removes the
-	// single-family dependence that an ML-DSA-only or SLH-DSA-only key
-	// carries. Encodings (see crypto/composite.go): the public key is
+	// signatures verify. Encodings (see crypto/composite.go): public key =
 	// ML-DSA-87 pk || SLH-DSA pk (2592||32 = 2624 bytes); the signature
 	// is ML-DSA-87 sig || SLH-DSA sig (4627||7856 = 12483 bytes).
 	SchemeCompositeMLDSA87SLHDSA128s SignatureScheme = 5
